@@ -1,0 +1,12 @@
+node_modules/
+.DS_Store
+Thumbs.db
+*.log
+.env
+.env.*
+
+# 本地编排与个人开发交接笔记（不随公共扩展分发）
+.tavernweave/
+总设计案.md
+项目实现步骤蓝图.md
+NEXT.md

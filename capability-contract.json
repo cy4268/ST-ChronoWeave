@@ -1,0 +1,58 @@
+{
+  "schemaVersion": 1,
+  "minimum": {
+    "sillytavern": "1.14.0",
+    "tavernHelper": null
+  },
+  "requirements": [
+    {
+      "id": "host-context",
+      "owner": "sillytavern",
+      "symbol": "SillyTavern.getContext",
+      "required": true,
+      "fallback": null
+    },
+    {
+      "id": "event-bus",
+      "owner": "sillytavern",
+      "symbol": "SillyTavern.getContext().eventSource",
+      "required": true,
+      "fallback": null
+    },
+    {
+      "id": "chat-metadata",
+      "owner": "sillytavern",
+      "symbol": "SillyTavern.getContext().chatMetadata",
+      "required": true,
+      "fallback": null
+    },
+    {
+      "id": "extension-prompt",
+      "owner": "sillytavern",
+      "symbol": "SillyTavern.getContext().setExtensionPrompt",
+      "required": true,
+      "fallback": null
+    },
+    {
+      "id": "generate-raw",
+      "owner": "sillytavern",
+      "symbol": "SillyTavern.getContext().generateRaw",
+      "required": false,
+      "fallback": "主 API 裸调用不可用时，提示切换至独立 OpenAI 兼容副 API 渠道，期间仅启用本地全文检索而不阻断聊天"
+    },
+    {
+      "id": "function-tools",
+      "owner": "sillytavern",
+      "symbol": "SillyTavern.getContext().registerFunctionTool",
+      "required": false,
+      "fallback": "当前宿主或补全源不支持原生工具注册时，自动隐藏原生工具开关并保持默认旁路探针模式"
+    },
+    {
+      "id": "slash-commands",
+      "owner": "sillytavern",
+      "symbol": "SillyTavern.getContext().SlashCommandParser",
+      "required": false,
+      "fallback": "斜杠命令解析器不可用时跳过 /cw-* 命令注册，仍可通过顶栏按钮与扩展设置区操作"
+    }
+  ]
+}

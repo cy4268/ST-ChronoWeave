@@ -1,0 +1,19 @@
+{
+  "display_name": "ChronoWeave · 织时记忆引擎",
+  "loading_order": 120,
+  "js": "index.js",
+  "css": "style.css",
+  "author": "cy4268",
+  "version": "0.1.0",
+  "homePage": "https://github.com/cy4268/ST-ChronoWeave",
+  "minimum_client_version": "1.14.0",
+  "auto_update": true,
+  "generate_interceptor": "ChronoWeave_interceptGeneration",
+  "hooks": {
+    "install": "onInstall",
+    "activate": "onActivate",
+    "enable": "onEnable",
+    "disable": "onDisable",
+    "clean": "onClean"
+  }
+}

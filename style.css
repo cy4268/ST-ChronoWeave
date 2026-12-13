@@ -1,0 +1,41 @@
+/* ChronoWeave 宿主侧最小注入样式（主抽屉内部样式完全隔离于 Shadow DOM 中） */
+
+.chronoweave-settings-card {
+  margin: 6px 0;
+}
+
+.chronoweave-settings-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-top: 8px;
+}
+
+.chronoweave-settings-summary {
+  font-size: 0.88em;
+  opacity: 0.82;
+  line-height: 1.5;
+  margin-top: 6px;
+}
+
+#chronoweave-topbar-btn {
+  position: relative;
+  cursor: pointer;
+}
+
+#chronoweave-topbar-btn .cw-dot {
+  position: absolute;
+  right: 1px;
+  bottom: 2px;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background-color: #d99b52;
+  box-shadow: 0 0 0 1.5px rgba(18, 20, 26, 0.9);
+  pointer-events: none;
+}
+
+#chronoweave-topbar-btn.is-busy .cw-dot {
+  background-color: #6ea8d9;
+}
