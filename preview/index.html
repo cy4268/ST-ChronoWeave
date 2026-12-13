@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ChronoWeave · 离线交互沙盒预览（非真实酒馆宿主）</title>
+  <link rel="stylesheet" href="../style.css" />
+  <style>
+    body {
+      margin: 0;
+      font-family: "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", system-ui, sans-serif;
+      background: #0f1115;
+      color: rgba(255, 255, 255, 0.88);
+      min-height: 100vh;
+    }
+    .sandbox-banner {
+      background: #1d212b;
+      border-bottom: 1px solid rgba(217, 155, 82, 0.35);
+      padding: 10px 18px;
+      font-size: 13px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .sandbox-controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .sandbox-btn {
+      background: #262b36;
+      color: #f0f2f5;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 6px;
+      padding: 6px 12px;
+      font-size: 12.5px;
+      cursor: pointer;
+    }
+    .sandbox-btn:hover {
+      border-color: #d99b52;
+    }
+    .mock-chat {
+      max-width: 720px;
+      margin: 20px auto;
+      padding: 0 16px 80px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .mes {
+      background: #181b22;
+      border: 1px solid rgba(255, 255, 255, 0.07);
+      border-radius: 8px;
+      padding: 11px 14px;
+      font-size: 13.5px;
+      line-height: 1.65;
+    }
+    .mes.is-hidden {
+      opacity: 0.48;
+      border-style: dashed;
+    }
+    .mes-head {
+      display: flex;
+      justify-content: space-between;
+      font-size: 12px;
+      color: rgba(255, 255, 255, 0.5);
+      margin-bottom: 4px;
+      font-family: Consolas, monospace;
+    }
+  </style>
+</head>
+<body>
+  <div class="sandbox-banner">
+    <div>
+      <strong>离线交互预览沙盒</strong>
+      <span style="opacity:0.75;margin-left:8px;">仅用于检视抽屉界面、BM25 原楼搜索与双时态分支回退，不代表真实酒馆宿主验收。</span>
+    </div>
+    <div class="sandbox-controls" id="top-settings-holder">
+      <button class="sandbox-btn" id="btn-open-drawer" onclick="document.getElementById('chronoweave-topbar-btn')?.click()">打开/关闭记忆档案抽屉</button>
+      <button class="sandbox-btn" id="btn-sim-probe">模拟玩家追问旧信物（触发探针）</button>
+      <button class="sandbox-btn" id="btn-sim-swipe">切换 #6 楼 Swipe（验证旧伤自动复活）</button>
+    </div>
+  </div>
+
+  <main class="mock-chat" id="chat-container"></main>
+
+  <script type="module">
+    import { setHostContextOverride } from '../src/host.js';
+    import { setLlmCompletionOverride } from '../src/llm.js';
+    import { engine } from '../src/engine.js';
+    import { onActivate } from '../index.js';
+
+    const sampleChat = [
+      { name: '林晚', is_user: false, is_system: false, mes: '雨夜寒重，城南码头的渡船只剩最后一班。她按住腰间短刃，警惕地打量四周。' },
+      { name: '玩家', is_user: true, is_system: false, mes: '我把祖传的半块青玉佩先寄存在城南老当铺掌柜手里，换了三十两纹银和一张通关路引。' },
+      { name: '林晚', is_user: false, is_system: false, mes: '追兵突至，林晚替你格挡暗箭，右腕被刀锋划开一道深口，只能缠上白布，暂时不能提重物。' },
+      { name: '玩家', is_user: true, is_system: false, mes: '我谎称自己只是进京赶考的落魄书生，绝口不提镇抚司暗桩的身份，并与她约定七日后子时在归雁塔碰头。' },
+      { name: '林晚', is_user: false, is_system: false, mes: '她信了你的书生说辞，点头应下归雁塔之约，临别前叮嘱你收好当铺票据。' },
+      { name: '玩家', is_user: true, is_system: false, mes: '五天后在客栈重逢，郎中为她拆去纱布。' },
+      {
+        name: '林晚',
+        is_user: false,
+        is_system: false,
+        swipe_id: 0,
+        swipes: [
+          '右腕刀口已经彻底愈合结痂，仅留下一道浅痕，她试着挽了个剑花，行动已无大碍。',
+          '伤口因淋雨再度发炎红肿，郎中警告至少还需静养半月，右手依旧使不上力。'
+        ],
+        mes: '右腕刀口已经彻底愈合结痂，仅留下一道浅痕，她试着挽了个剑花，行动已无大碍。'
+      }
+    ];
+
+    const mockCtx = {
+      chat: sampleChat,
+      name1: '玩家',
+      name2: '林晚',
+      chatId: 'preview-chat-001',
+      extensionSettings: {
+        chronoweave: {
+          enabled: true,
+          hotWindowMin: 3,
+          hotWindowMax: 5,
+          hideArchivedFloors: true,
+          scoutEnabled: true,
+          scoutMaxSteps: 2,
+          sleepConsolidation: true
+        }
+      },
+      chatMetadata: {
+        chronoweave: {
+          schemaVersion: 1,
+          frozenUntilFloor: 3,
+          epochs: [
+            {
+              id: 'ep_demo_1',
+              startFloor: 0,
+              endFloor: 3,
+              endSwipeId: 0,
+              title: '雨夜码头遇袭与当铺典玉',
+              timeSpan: '第一日亥时',
+              summary: '主角将半块青玉佩典当于城南老当铺换取银两路引；码头遇袭时林晚替主角挡刀伤及右腕；主角隐瞒镇抚司身份自称书生，双方约定七日后子时归雁塔汇合。',
+              keyEntities: ['林晚', '青玉佩', '城南老当铺', '归雁塔']
+            }
+          ],
+          beliefs: [
+            {
+              id: 'b_old_wound',
+              subject: '林晚',
+              topic: '右腕伤势',
+              claim: '码头挡刀致右腕划伤，缠着白布，无法提重物',
+              holder: 'objective',
+              pinned: false,
+              validFrom: { floor: 2, swipeId: 0, storyTime: '第一日亥时' },
+              supersededBy: 'b_healed',
+              revoked: false,
+              evidenceFloors: [2]
+            },
+            {
+              id: 'b_healed',
+              subject: '林晚',
+              topic: '右腕伤势',
+              claim: '右腕刀伤已拆线愈合，仅留浅痕，剑招行动无碍',
+              holder: 'objective',
+              pinned: false,
+              validFrom: { floor: 6, swipeId: 0, storyTime: '第六日午时' },
+              supersededBy: null,
+              revoked: false,
+              evidenceFloors: [6]
+            },
+            {
+              id: 'b_jade',
+              subject: '半块青玉佩',
+              topic: '存放去向',
+              claim: '寄存在城南老当铺掌柜处，换取了三十两纹银与通关路引',
+              holder: 'objective',
+              pinned: true,
+              validFrom: { floor: 1, swipeId: 0, storyTime: '第一日戌时' },
+              supersededBy: null,
+              revoked: false,
+              evidenceFloors: [1]
+            },
+            {
+              id: 'b_persp_lin',
+              subject: '主角身份',
+              topic: '主观认知',
+              claim: '以为你是进京赶考的落魄书生，不知晓镇抚司暗桩身份',
+              holder: 'npc:林晚',
+              pinned: false,
+              validFrom: { floor: 4, swipeId: 0, storyTime: '第一日亥时' },
+              supersededBy: null,
+              revoked: false,
+              evidenceFloors: [3, 4]
+            }
+          ],
+          threads: [
+            {
+              id: 't_tower',
+              kind: 'promise',
+              title: '七日后子时归雁塔碰头',
+              detail: '码头分别时立下的汇合约定',
+              createdAt: { floor: 3, swipeId: 0, storyTime: '第一日亥时' },
+              resolvedAt: null,
+              revoked: false,
+              evidenceFloors: [3, 4]
+            }
+          ],
+          diagnostics: { lastScout: null, lastConsolidation: null, lastError: null }
+        }
+      },
+      eventTypes: {
+        CHAT_CHANGED: 'chat_id_changed',
+        CHARACTER_MESSAGE_RENDERED: 'character_message_rendered',
+        MESSAGE_SWIPED: 'message_swiped'
+      },
+      eventSource: {
+        _h: {},
+        on(k, fn) { (this._h[k] ||= []).push(fn); },
+        removeListener(k, fn) { this._h[k] = (this._h[k] || []).filter((x) => x !== fn); }
+      },
+      setExtensionPrompt() {},
+      saveSettingsDebounced() {},
+      saveMetadataDebounced() {}
+    };
+
+    setHostContextOverride(mockCtx);
+
+    let stepCall = 0;
+    setLlmCompletionOverride(async () => {
+      stepCall += 1;
+      if (stepCall % 2 === 1) {
+        return JSON.stringify({
+          status: 'need_search',
+          gap: '需要核实早期典当玉佩的具体当铺名与换取之物',
+          queries: ['青玉佩 当铺'],
+          readFloors: [],
+          briefing: ''
+        });
+      }
+      return JSON.stringify({
+        status: 'ready',
+        gap: '已核实当铺典当原话',
+        queries: [],
+        readFloors: [],
+        briefing: '- 玩家曾在雨夜将祖传半块青玉佩寄存在「城南老当铺」掌柜处，换得三十两纹银与一张通关路引 [#1]。'
+      });
+    });
+
+    function renderMockChat() {
+      const box = document.getElementById('chat-container');
+      box.innerHTML = '';
+      sampleChat.forEach((m, i) => {
+        const div = document.createElement('div');
+        div.className = `mes ${m.is_system ? 'is-hidden' : ''}`;
+        div.setAttribute('mesid', String(i));
+        const swipeNote = Array.isArray(m.swipes) ? ` · Swipe #${m.swipe_id}` : '';
+        div.innerHTML = `
+          <div class="mes-head">
+            <span>#${i} · ${m.name}${swipeNote}</span>
+            <span>${m.is_system ? '已归档折叠 (is_system)' : '热区原文可见'}</span>
+          </div>
+          <div>${m.swipes ? m.swipes[m.swipe_id || 0] : m.mes}</div>
+        `;
+        box.appendChild(div);
+      });
+    }
+
+    await onActivate();
+    renderMockChat();
+    document.getElementById('chronoweave-topbar-btn')?.click();
+
+    document.getElementById('btn-sim-probe').addEventListener('click', async () => {
+      sampleChat.push({ name: '玩家', is_user: true, is_system: false, mes: '对了，咱们当初在当铺押那块玉佩换了多少银子和什么凭证来着？' });
+      await engine.interceptBeforeGeneration(sampleChat, 4096, () => {}, 'normal');
+      renderMockChat();
+    });
+
+    document.getElementById('btn-sim-swipe').addEventListener('click', async () => {
+      const msg6 = sampleChat[6];
+      msg6.swipe_id = msg6.swipe_id === 0 ? 1 : 0;
+      msg6.mes = msg6.swipes[msg6.swipe_id];
+      await engine.onTimelineMutated();
+      renderMockChat();
+    });
+  </script>
+</body>
+</html>
