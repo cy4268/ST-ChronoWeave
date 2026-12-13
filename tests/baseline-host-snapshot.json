@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "capturedAt": "2026-12-12T19:00:42Z",
+  "versions": {
+    "sillytavern": "1.14.0",
+    "tavernHelper": null
+  },
+  "symbols": [
+    "SillyTavern.getContext",
+    "SillyTavern.getContext().eventSource",
+    "SillyTavern.getContext().chatMetadata",
+    "SillyTavern.getContext().setExtensionPrompt",
+    "SillyTavern.getContext().generateRaw",
+    "SillyTavern.getContext().registerFunctionTool",
+    "SillyTavern.getContext().SlashCommandParser"
+  ]
+}
