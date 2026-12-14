@@ -437,3 +437,180 @@ test('副 API 模型列表拉取：支持 URL 规范化、多格式解析以及 
     /拉取模型失败/,
   );
 });
+
+test('真机回归护栏：generate_interceptor 收到剔除隐藏楼的 coreChat 缩水副本时，绝不误回退高楼层双时态状态，且多幕积压可单次连跑至下限水位', async () => {
+  resetSettingsStateForTests();
+  const promptSlots = new Map();
+  const fullChat = Array.from({ length: 40 }, (_, i) => ({
+    name: i % 2 === 0 ? '墨恒' : '沈知遥',
+    is_user: i % 2 === 0,
+    is_system: false,
+    swipe_id: 0,
+    mes: i === 19 ? '渡口狂风吹断裂纹青竹伞，改购乌木铁骨折扇防身' : `第 ${i} 楼剧情文本`,
+  }));
+
+  const mockCtx = {
+    chat: fullChat,
+    chatId: 'corechat-regression-test',
+    name2: '沈知遥',
+    extensionSettings: {
+      chronoweave: {
+        enabled: true,
+        hotWindowMin: 16,
+        hotWindowMax: 28,
+        hideArchivedFloors: true,
+        scoutEnabled: true,
+        scoutMaxSteps: 2,
+      },
+    },
+    chatMetadata: {},
+    eventTypes: {},
+    eventSource: { on() {}, removeListener() {} },
+    setExtensionPrompt(key, val) {
+      promptSlots.set(key, val);
+    },
+    saveSettingsDebounced() {},
+    saveMetadataDebounced() {},
+  };
+
+  setHostContextOverride(mockCtx);
+
+  let passCount = 0;
+  setLlmCompletionOverride(async ({ purpose }) => {
+    if (purpose === '睡眠期记忆整理') {
+      passCount += 1;
+      if (passCount === 1) {
+        return JSON.stringify({
+          epoch: { title: '第一幕', summary: '第一幕摘要' },
+          beliefs: [{ subject: '沈知遥', topic: '左腕伤势', claim: '左腕中毒缠白麻布', holder: 'objective' }],
+          newThreads: [{ kind: 'promise', title: '东市赎银怀表', detail: '尽快赎回' }],
+        });
+      }
+      return JSON.stringify({
+        epoch: { title: '第二幕', summary: '第二幕摘要' },
+        beliefs: [
+          { subject: '沈知遥', topic: '左腕伤势', claim: '左腕已彻底痊愈可拉硬弓', holder: 'objective' },
+          { subject: '墨恒', topic: '随身器物', claim: '改佩乌木铁骨折扇', holder: 'objective' },
+        ],
+      });
+    }
+    return JSON.stringify({ status: 'sufficient', gap: '', queries: [], readFloors: [], briefing: '' });
+  });
+
+  await engine.hydrateCurrentChat();
+  // 单次点击「立即提炼」应连续跑完 #0..#11 与 #12..#23 两幕，使热区直降到 16 楼
+  const consol = await engine.triggerConsolidation({ forceManual: true });
+  assert.equal(consol.executed, true);
+  assert.equal(consol.passes, 2, '40 楼积压应单次连续归档 2 幕直达 hotWindowMin=16');
+  assert.equal(fullChat.filter((m) => m.is_system).length, 24, '#0..#23 共 24 楼应被设为隐藏');
+
+  // 模拟 SillyTavern runGenerationInterceptors 传入剔除了 is_system=true 后的 coreChat（长度仅 16 < 23！）
+  fullChat.push({ name: '墨恒', is_user: true, is_system: false, mes: '你现在手腕还能拉弓吗？' });
+  const coreChat = fullChat.filter((m) => !m.is_system);
+  assert.equal(coreChat.length, 17, 'coreChat 长度小于 #23');
+
+  await engine.interceptBeforeGeneration(coreChat, 4096, () => {}, 'normal');
+
+  const briefing = promptSlots.get('chronoweave_briefing') || '';
+  assert.ok(briefing.includes('左腕已彻底痊愈可拉硬弓'), '尾部简报必须保留 #23 最新痊愈信念，不得因 coreChat 缩水而回退到 #11');
+  assert.ok(briefing.includes('改佩乌木铁骨折扇'), '尾部简报必须保留 #23 乌木铁骨折扇信念');
+  assert.ok(!briefing.includes('左腕中毒缠白麻布'), '已被接替的 #11 旧伤情绝不得在拦截后复活');
+
+  const hits19 = engine.archive.search('乌木铁骨折扇', { chat: fullChat });
+  assert.equal(hits19.length, 1);
+  assert.equal(hits19[0].floor, 19, 'BM25 索引中的 #19 原楼不得被 coreChat 冲刷覆盖');
+
+  setHostContextOverride(null);
+  setLlmCompletionOverride(null);
+  await engine.shutdown();
+});
+
+test('300 楼高上下文规模化护栏：大积压自适应分幕一次追平至热区下限，且 45+ 卡片溢出时词元相关性召回早期信念并与探针视野对齐', async () => {
+  resetSettingsStateForTests();
+  const promptSlots = new Map();
+  const fullChat = Array.from({ length: 300 }, (_, i) => ({
+    name: i % 2 === 0 ? '墨恒' : '沈知遥',
+    is_user: i % 2 === 0,
+    is_system: false,
+    swipe_id: 0,
+    mes:
+      i === 3
+        ? '西洋座钟底座刻着梅花暗印，内壁铜铭牌刻着乾字柒叁玖号匠人胡顺造'
+        : `第 ${i} 楼长线日常与远行游历剧情记录`,
+  }));
+
+  const mockCtx = {
+    chat: fullChat,
+    chatId: 'scale-300-test',
+    name2: '沈知遥',
+    extensionSettings: {
+      chronoweave: {
+        enabled: true,
+        hotWindowMin: 16,
+        hotWindowMax: 28,
+        hideArchivedFloors: true,
+        scoutEnabled: true,
+        scoutMaxSteps: 2,
+      },
+    },
+    chatMetadata: {},
+    eventTypes: {},
+    eventSource: { on() {}, removeListener() {} },
+    setExtensionPrompt(key, val) {
+      promptSlots.set(key, val);
+    },
+    saveSettingsDebounced() {},
+    saveMetadataDebounced() {},
+  };
+
+  setHostContextOverride(mockCtx);
+
+  let passIdx = 0;
+  let lastScoutPromptSeen = '';
+  setLlmCompletionOverride(async ({ purpose, userPrompt }) => {
+    if (purpose === '睡眠期记忆整理') {
+      passIdx += 1;
+      // 模拟每一幕产出 6 张信念卡（8 幕共 48 张卡，超出单轮注入上限 32 张）
+      const beliefs = Array.from({ length: 6 }, (_, k) => ({
+        subject: passIdx === 1 && k === 0 ? '西洋座钟' : `游历见闻_${passIdx}_${k}`,
+        topic: passIdx === 1 && k === 0 ? '内壁铜铭牌' : `风物记录_${k}`,
+        claim:
+          passIdx === 1 && k === 0
+            ? '铜铭牌刻有乾字柒叁玖号·匠人胡顺造'
+            : `第 ${passIdx} 幕第 ${k} 项无关联支线见闻`,
+        holder: 'objective',
+      }));
+      return JSON.stringify({
+        epoch: { title: `第 ${passIdx} 幕纪事`, summary: `第 ${passIdx} 幕核心经过` },
+        beliefs,
+      });
+    }
+    lastScoutPromptSeen = userPrompt;
+    return JSON.stringify({ status: 'sufficient', gap: '', queries: [], readFloors: [], briefing: '' });
+  });
+
+  await engine.hydrateCurrentChat();
+  const consol = await engine.triggerConsolidation({ forceManual: true });
+  assert.equal(consol.executed, true);
+  assert.equal(consol.passes, 8, '300 楼积压（284 楼待归档）应按自适应 36 楼/幕在 8 幕内一次追平至 16 楼热区');
+  assert.equal(fullChat.filter((m) => m.is_system).length, 284, '#0..#283 共 284 楼应全部归档折叠');
+
+  // 第 #300 楼玩家提问仅提及维度词「铜铭牌」（未直接说出主体名「西洋座钟」），词元相关性打分应把第 1 幕老卡从 48 张卡里精准顶入注入集
+  fullChat.push({ name: '墨恒', is_user: true, is_system: false, mes: '知遥，你还记得第一天看到的那块铜铭牌上刻着什么编号吗？' });
+  const coreChat = fullChat.filter((m) => !m.is_system);
+  await engine.interceptBeforeGeneration(coreChat, 4096, () => {}, 'normal');
+
+  const briefing = promptSlots.get('chronoweave_briefing') || '';
+  assert.ok(
+    briefing.includes('乾字柒叁玖号'),
+    '即便存在 48 张信念卡且早期卡在 #35 楼，词元相关性也应把命中的「铜铭牌」早期卡召回进尾部简报',
+  );
+  assert.ok(
+    lastScoutPromptSeen.includes('乾字柒叁玖号'),
+    '探针看到的活跃信念集必须与尾部注入器保持对齐',
+  );
+
+  setHostContextOverride(null);
+  setLlmCompletionOverride(null);
+  await engine.shutdown();
+});
