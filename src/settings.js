@@ -35,8 +35,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
     maxTokens: 2200,
     timeoutSec: 60,
   },
-  /** 冻结章节概览注入深度（大深度贴近聊天顶部，幕内恒定不变） */
-  epochDepth: 9999,
+  /** 冻结章节概览注入深度（高于热区上限水位即可置顶于可见聊天历史之上，避免 9999 触发 ST 逐层空循环） */
+  epochDepth: 120,
   /** 动态活跃信念 + 当轮探针证据简报注入深度（低深度贴近最新回复，不破前缀缓存） */
   stateDepth: 1,
   /** 清洗正文时额外剥离的自定义块标签名（如思维链 think、状态栏 status） */
@@ -75,7 +75,8 @@ export function normalizeBounds(raw) {
   s.hotWindowMin = minHot;
   s.hotWindowMax = maxHot;
   s.scoutMaxSteps = Math.max(1, Math.min(3, Math.trunc(Number(s.scoutMaxSteps) || 2)));
-  s.epochDepth = Math.max(0, Math.min(99999, Math.trunc(Number(s.epochDepth) ?? 9999)));
+  const rawEpochDepth = Math.trunc(Number(s.epochDepth) ?? 120);
+  s.epochDepth = rawEpochDepth >= 9999 ? 120 : Math.max(10, Math.min(400, rawEpochDepth));
   s.stateDepth = Math.max(0, Math.min(50, Math.trunc(Number(s.stateDepth) ?? 1)));
   if (!['follow_main', 'custom_openai'].includes(s.apiMode)) {
     s.apiMode = 'follow_main';

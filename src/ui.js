@@ -720,7 +720,7 @@ export class ChronoWeaveDrawerUI {
         </div>
         <div class="cw-header-actions">
           <button type="button" class="cw-btn cw-btn-primary" data-action="consolidate" ${vm.isConsolidating ? 'disabled' : ''}>
-            ${vm.isConsolidating ? '整理中…' : '立即提炼'}
+            ${vm.isConsolidating ? escapeHtml(vm.consolidationProgress || '整理中…') : '立即提炼'}
           </button>
           <button type="button" class="cw-btn cw-btn-ghost" data-action="close" aria-label="关闭档案抽屉">✕</button>
         </div>

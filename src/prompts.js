@@ -18,9 +18,9 @@ export const SCOUT_SYSTEM_PROMPT = `你是角色扮演上下文引擎的「证�
 }
 
 决策准则：
-1. 若最新输入只是顺着最近几楼自然寒暄或推进，热区与在场信念已够用，立刻返回 {"status":"sufficient","gap":"","queries":[],"readFloors":[],"briefing":""}。
-2. 若提及早期事件、信物、旧约定、矛盾证词或久未登场的人物细节，而热区未包含原文依据，先用 status="need_search" 给出精炼关键词，或根据章节目录用 status="need_floors" 直接点名楼层。
-3. 当输入材料中已附带【已检索到的原楼片段】且足以回答缺口时，立刻以 status="ready" 输出带 [#楼层号] 的 briefing，不要做多余检索。`;
+1. 若最新输入只是顺着最近几楼自然寒暄或推进，或询问的当前最新状态（如当前伤势、当前随身器物、哪些约定已办结）在【当前活跃信念与状态】中已明确给出结论，立刻返回 {"status":"sufficient","gap":"","queries":[],"readFloors":[],"briefing":""}。
+2. 若提及早期原话细节、器物铭文编号、具体字句或活跃信念未收录的细节经过，先用 status="need_search" 给出精炼关键词，或根据章节目录用 status="need_floors" 直接点名楼层。
+3. 当输入材料中已附带【已检索到的原楼证据】且足以回答缺口时，立刻以 status="ready" 输出带 [#楼层号] 的 briefing（注意：楼层号越大时间越晚，绝不可用早期旧楼已过时的状态去覆盖【当前活跃信念与状态】中的较晚事实）。`;
 
 export function buildScoutUserPrompt({
   userInput,
@@ -87,8 +87,8 @@ export const CONSOLIDATION_SYSTEM_PROMPT = `你是长篇互动叙事的「双时
 
 硬性边界：
 1. 拒绝填表凑数：没有实质变化就不输出对应条目；日常寒暄、一次性动作不写入长期信念卡。
-2. 严守认知视角（holder）：旁白、玩家内心独白或角色 A 私下得知的秘密，绝不能写成角色 B 的已知事实；若某角色被欺骗或误会，用 "holder": "npc:角色名" 如实记录其误以为的认知，待揭穿时再用 supersedesId 接替修正。
-3. 状态接替而非拼接：伤势好转、换装、关系质变、位置转移时，输出变化后的干净新状态并用 supersedesId 指向旧卡 id（彻底痊愈无后遗症也可直接把旧卡 id 放入 retireBeliefIds）。`;
+2. 严守认知视角（holder）：旁白、玩家独自行动得知的秘密或角色 A 私下获知的情报，绝不能写成不知情角色 B 的已知事实！若某秘密仅有玩家或部分人知情（在 claim 中注明知情范围，如「仅墨恒私下得知，沈知遥不知情」），同时必须用 "holder": "npc:被蒙鼓里的角色名" 记录该角色当前仍以为的旧认知或误解，待日后当面揭穿时再用 supersedesId 接替修正。
+3. 状态接替而非拼接：伤势好转、器物损毁更换、关系质变、位置转移时，输出变化后的干净新状态并用 supersedesId 指向旧卡 id（彻底解除且无需保留新描述的旧卡也可放入 retireBeliefIds）。`;
 
 export function buildConsolidationUserPrompt({
   startFloor,

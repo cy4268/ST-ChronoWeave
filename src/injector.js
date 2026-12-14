@@ -18,6 +18,7 @@ import {
   PROMPT_KEYS,
   restoreHiddenFloors,
 } from './host.js';
+import { tokenizeText } from './tokenizer.js';
 
 /**
  * 同步归档旧楼层的 `is_system` 隐藏标记（仅在分块冻结边界变化或开关切换时产生改动）。
@@ -67,24 +68,41 @@ export function compileEpochsPrompt(activeEpochs) {
     '<chronoweave_past_epochs>',
     '【前情章节脉络（早期楼层已折叠，以下为按时间顺序归档的核心经过）】',
   ];
-  for (const ep of activeEpochs) {
+  const fullSummaryCutoff = Math.max(0, activeEpochs.length - 24);
+  for (let idx = 0; idx < activeEpochs.length; idx += 1) {
+    const ep = activeEpochs[idx];
     const timeTag = ep.timeSpan ? ` | ${ep.timeSpan}` : '';
-    lines.push(`- [#${ep.startFloor}–#${ep.endFloor}${timeTag}] 《${ep.title}》：${ep.summary}`);
+    if (idx < fullSummaryCutoff) {
+      lines.push(`- [#${ep.startFloor}–#${ep.endFloor}${timeTag}] 《${ep.title}》`);
+    } else {
+      lines.push(`- [#${ep.startFloor}–#${ep.endFloor}${timeTag}] 《${ep.title}》：${ep.summary}`);
+    }
   }
   lines.push('</chronoweave_past_epochs>');
   return lines.join('\n');
 }
 
 /**
- * 按近期在场上下文筛选并做认知视角隔离的活跃信念卡。
+ * 按近期在场上下文 + 词元相关性筛选并做认知视角隔离的活跃信念卡。
+ * 支持百楼以上高上下文：即便第 #3 楼的早期活跃信念排在几十张新卡之前，只要本轮提问命中其主体/维度/断言词元即优先召回。
  */
-export function selectSceneScopedBeliefs(activeBeliefs, { recentSceneText = '', primaryCharName = '', maxCards = 28 } = {}) {
+export function selectSceneScopedBeliefs(
+  activeBeliefs,
+  { recentSceneText = '', focusText = '', primaryCharName = '', maxCards = 32 } = {},
+) {
   if (!Array.isArray(activeBeliefs) || activeBeliefs.length === 0) {
     return { objective: [], perspective: [] };
   }
 
-  const sceneLower = `${primaryCharName} ${recentSceneText}`.toLowerCase();
+  const sceneLower = `${primaryCharName} ${focusText} ${recentSceneText}`.toLowerCase();
+  const focusLower = String(focusText || '').toLowerCase();
   const primaryLower = String(primaryCharName || '').trim().toLowerCase();
+  const focusTokenSet = new Set(
+    tokenizeText(focusText, { forQuery: true }).filter((tok) => tok && tok.length >= 2),
+  );
+  const sceneTokenSet = new Set(
+    tokenizeText(recentSceneText, { forQuery: true }).filter((tok) => tok && tok.length >= 2),
+  );
 
   const scoredObjective = [];
   const scoredPerspective = [];
@@ -92,8 +110,26 @@ export function selectSceneScopedBeliefs(activeBeliefs, { recentSceneText = '', 
   for (const b of activeBeliefs) {
     if (!b || !b.claim) continue;
     const subjectLower = b.subject.toLowerCase();
-    const inScene = subjectLower && sceneLower.includes(subjectLower);
-    const weight = (b.pinned ? 100 : 0) + (inScene ? 20 : 0) + Math.max(0, b.validFrom?.floor ?? 0) * 0.01;
+    const inFocus = Boolean(subjectLower && focusLower.includes(subjectLower));
+    const inScene = Boolean(subjectLower && sceneLower.includes(subjectLower));
+    let focusOverlap = 0;
+    let ambientOverlap = 0;
+    if (focusTokenSet.size > 0 || sceneTokenSet.size > 0) {
+      const cardTokens = new Set(
+        tokenizeText(`${b.subject || ''} ${b.topic || ''} ${b.claim || ''}`, { forQuery: true }).filter(
+          (tok) => tok && tok.length >= 2,
+        ),
+      );
+      for (const tok of cardTokens) {
+        if (focusTokenSet.has(tok)) focusOverlap += 1;
+        else if (sceneTokenSet.has(tok)) ambientOverlap += 1;
+      }
+    }
+    const weight =
+      (b.pinned ? 100 : 0) +
+      (inFocus ? 32 : inScene ? 18 : 0) +
+      Math.min(56, focusOverlap * 16 + ambientOverlap * 4) +
+      Math.max(0, b.validFrom?.floor ?? 0) * 0.01;
 
     if (b.holder === 'objective') {
       scoredObjective.push({ belief: b, weight });
@@ -132,14 +168,21 @@ export function compileTailBriefingPrompt({
   if (!projection) return '';
 
   const recentTexts = [];
+  let focusText = '';
   for (let i = Math.max(0, chat.length - 5); i < chat.length; i += 1) {
     const t = extractCleanMessageText(chat[i], stripTags);
-    if (t) recentTexts.push(t);
+    if (t) {
+      recentTexts.push(t);
+      if (i === chat.length - 1) {
+        focusText = t;
+      }
+    }
   }
   const recentSceneText = recentTexts.join('\n');
 
   const { objective, perspective } = selectSceneScopedBeliefs(projection.activeBeliefs, {
     recentSceneText,
+    focusText,
     primaryCharName,
   });
   const openThreads = projection.openThreads.slice(-10);
@@ -161,7 +204,7 @@ export function compileTailBriefingPrompt({
   }
 
   if (perspective.length > 0) {
-    sections.push('■ 角色主观认知边界（注意：仅对应角色本人知晓或误以为如此，其他未获知的角色不得跨视角全知）：');
+    sections.push('■ 角色主观认知防穿帮边界（硬约束：角色言行与推理只能基于其自身知晓的信息；凡标注某角色「不知情/仍以为」的事项，哪怕上方客观状态另有真相，该角色也绝不可未卜先知）：');
     for (const b of perspective) {
       const floorRef = b.validFrom?.floor >= 0 ? ` [#${b.validFrom.floor}]` : '';
       sections.push(`- 仅「${b.holderName}」视角｜${b.subject}（${b.topic}）：${b.claim}${floorRef}`);

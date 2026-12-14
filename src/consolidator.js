@@ -17,14 +17,20 @@ import { extractCleanMessageText, getActiveSwipeId, isTrackableChatMessage } fro
 
 /**
  * 计算当前聊天的热区与分块归档计划。
+ *
+ * @param {any[]} chat
+ * @param {any} projection
+ * @param {any} settings
+ * @param {{ continueToMin?: boolean }} [options] `continueToMin=true` 用于已触发归档后的连续追赶批次，直至热区回落到 `hotWindowMin`
  */
-export function computeEpochWindow(chat, projection, settings) {
+export function computeEpochWindow(chat, projection, settings, options = {}) {
   if (!Array.isArray(chat) || chat.length === 0) {
     return {
       frozenUntilFloor: -1,
       hotStartFloor: 0,
       unfrozenFloors: [],
       needsEpochFreeze: false,
+      remainingOverflowFloors: 0,
       freezeRange: null,
     };
   }
@@ -40,14 +46,22 @@ export function computeEpochWindow(chat, projection, settings) {
   const hotStartFloor = unfrozenFloors.length > 0 ? unfrozenFloors[0] : chat.length;
   const minHot = Math.max(4, Number(settings?.hotWindowMin) || 16);
   const maxHot = Math.max(minHot + 4, Number(settings?.hotWindowMax) || 28);
+  const threshold = options.continueToMin ? minHot : maxHot;
 
-  if (unfrozenFloors.length > maxHot) {
-    const freezeSlice = unfrozenFloors.slice(0, unfrozenFloors.length - minHot);
+  if (unfrozenFloors.length > threshold) {
+    const normalBatch = Math.max(6, maxHot - minHot);
+    const overflow = unfrozenFloors.length - minHot;
+    // 日常逐轮推进与两幕以内小积压（overflow <= 2 倍单幕，如 <= 24 楼）保持精细单幕（12 楼）；导入百楼/三百楼历史长存档（overflow > 2 倍单幕）时按 3 倍单幕（上限 36 楼）高速追平
+    const maxBatch = overflow > normalBatch * 2
+      ? Math.min(36, normalBatch * 3)
+      : normalBatch;
+    const freezeSlice = unfrozenFloors.slice(0, Math.min(overflow, maxBatch));
     return {
       frozenUntilFloor: frozenUntil,
       hotStartFloor,
       unfrozenFloors,
       needsEpochFreeze: freezeSlice.length > 0,
+      remainingOverflowFloors: Math.max(0, overflow - freezeSlice.length),
       freezeRange: freezeSlice.length > 0
         ? { startFloor: freezeSlice[0], endFloor: freezeSlice[freezeSlice.length - 1], floors: freezeSlice }
         : null,
@@ -59,6 +73,7 @@ export function computeEpochWindow(chat, projection, settings) {
     hotStartFloor,
     unfrozenFloors,
     needsEpochFreeze: false,
+    remainingOverflowFloors: 0,
     freezeRange: null,
   };
 }
@@ -82,7 +97,9 @@ export async function runMemoryConsolidation(params) {
   }
 
   const projection = projectActiveTimeline(state, chat);
-  const plan = computeEpochWindow(chat, projection, settings);
+  const plan = computeEpochWindow(chat, projection, settings, {
+    continueToMin: Boolean(params.continueToMin),
+  });
 
   let targetFloors = [];
   let shouldCreateEpoch = false;

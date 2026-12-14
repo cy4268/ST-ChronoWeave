@@ -46,6 +46,7 @@ export class ChronoWeaveEngine {
     this.scout = new SidecarScout();
     this.activeScopeId = null;
     this.isConsolidating = false;
+    this.consolidationProgress = '';
     this.isProbing = false;
     this.lastScoutBriefing = '';
     this._subscribers = new Set();
@@ -196,37 +197,92 @@ export class ChronoWeaveEngine {
     const ctrl = new AbortController();
     this._consolidationAbort = ctrl;
     this.isConsolidating = true;
+    this.consolidationProgress = '整理中…';
     this.notify();
 
     try {
-      const report = await runMemoryConsolidation({
-        chat: ctx.chat,
-        state,
-        settings,
-        forceManual,
-        signal: ctrl.signal,
-      });
+      // 日常自动睡眠整理单次最多跑 3 幕；玩家对百楼/三百楼长存档点击手动「立即提炼」时单次最多连跑 16 幕（配合自适应分幕跨度可一次消化 550+ 楼积压），且每完成一幕即时落盘更新界面
+      const maxPasses = forceManual ? 16 : 3;
+      let lastReport = { executed: false, reason: '无需整理' };
+      const agg = {
+        executed: false,
+        passes: 0,
+        addedBeliefs: 0,
+        supersededBeliefs: 0,
+        addedThreads: 0,
+        resolvedThreads: 0,
+        addedEpochs: [],
+      };
 
-      // 若整理期间用户已切走聊天，放弃跨聊天写回
-      if (getCurrentChatScopeId(ctx) !== scopeSnapshot) {
-        return { executed: false, reason: '聊天已切换，已取消写回' };
+      for (let pass = 0; pass < maxPasses; pass += 1) {
+        const allowManualBeliefPass = forceManual && pass === 0;
+        const report = await runMemoryConsolidation({
+          chat: ctx.chat,
+          state,
+          settings,
+          forceManual: allowManualBeliefPass,
+          continueToMin: pass > 0 || forceManual,
+          signal: ctrl.signal,
+        });
+
+        if (getCurrentChatScopeId(ctx) !== scopeSnapshot) {
+          return { executed: false, reason: '聊天已切换，已取消写回' };
+        }
+
+        if (!report.executed) {
+          if (pass === 0) lastReport = report;
+          break;
+        }
+
+        lastReport = report;
+        agg.executed = true;
+        agg.passes += 1;
+        agg.addedBeliefs += report.addedBeliefs || 0;
+        agg.supersededBeliefs += report.supersededBeliefs || 0;
+        agg.addedThreads += report.addedThreads || 0;
+        agg.resolvedThreads += report.resolvedThreads || 0;
+        if (report.addedEpoch) agg.addedEpochs.push(report.addedEpoch);
+
+        // 每幕完成后立即保存检查点并刷新折叠与面板进度，防止长存档中途网络抖动丢失已归档幕次
+        this._persistMetadata(ctx);
+        this.refreshContextProjection({ scoutBriefing: this.lastScoutBriefing });
+
+        // 若本轮只是热区内提炼信念（未达到跨幕冻结水位），只跑 1 次即停
+        if (report.mode !== 'epoch_freeze') break;
+
+        const nextProj = projectActiveTimeline(state, ctx.chat);
+        const nextPlan = computeEpochWindow(ctx.chat, nextProj, settings, { continueToMin: true });
+        if (!nextPlan.needsEpochFreeze) break;
+
+        const remainToMin = Math.max(0, nextPlan.unfrozenFloors.length - (Number(settings?.hotWindowMin) || 16));
+        this.consolidationProgress = `整理中（已完成 ${agg.passes} 幕 · 剩 ${remainToMin} 楼）…`;
+        this.notify();
       }
 
-      if (report.executed) {
-        this._persistMetadata(ctx);
+      if (agg.executed) {
         this.archive.syncFromChat(ctx.chat, { stripTags: settings.stripTags });
         if (scopeSnapshot) {
           await saveCachedIndexSnapshot(scopeSnapshot, this.archive.serialize());
           this.archive.dirty = false;
         }
-        this.refreshContextProjection({ scoutBriefing: this.lastScoutBriefing });
+        return {
+          ...lastReport,
+          passes: agg.passes,
+          addedBeliefs: agg.addedBeliefs,
+          supersededBeliefs: agg.supersededBeliefs,
+          addedThreads: agg.addedThreads,
+          resolvedThreads: agg.resolvedThreads,
+          addedEpoch: agg.addedEpochs[agg.addedEpochs.length - 1] || null,
+          addedEpochs: agg.addedEpochs,
+        };
       }
-      return report;
+      return lastReport;
     } catch (err) {
       state.diagnostics.lastError = `记忆整理失败：${err?.message || String(err)}`;
       return { executed: false, error: state.diagnostics.lastError };
     } finally {
       this.isConsolidating = false;
+      this.consolidationProgress = '';
       this._consolidationAbort = null;
       this.notify();
     }
@@ -234,8 +290,13 @@ export class ChronoWeaveEngine {
 
   /**
    * SillyTavern `generate_interceptor` 入口：生成前按需触发闭环探针并刷新尾部提示槽。
+   *
+   * ⚠️ 关键宿主陷阱防护：
+   * SillyTavern `runGenerationInterceptors(coreChat)` 传入的首参数 `coreChat` 是已经剔除了所有 `is_system === true`
+   * 隐藏楼层后的缩水副本！绝不能用 `coreChat` 去同步全文索引或计算双时态楼层投影，否则当 `coreChat.length` 小于
+   * 已归档楼层号时，会误判最新章节已被删楼并错误回退到旧状态。此处必须始终以完整的 `ctx.chat` 为唯一真实时间线！
    */
-  async interceptBeforeGeneration(chat, _contextSize, _abort, type) {
+  async interceptBeforeGeneration(interceptorChat, _contextSize, _abort, type) {
     if (type === 'quiet') return;
     const ctx = getHostContext();
     if (!ctx) return;
@@ -246,27 +307,33 @@ export class ChronoWeaveEngine {
       return;
     }
 
-    const activeChat = Array.isArray(chat) ? chat : ctx.chat;
-    if (!Array.isArray(activeChat) || activeChat.length === 0) return;
+    const fullChat =
+      Array.isArray(ctx.chat) && ctx.chat.length >= (Array.isArray(interceptorChat) ? interceptorChat.length : 0)
+        ? ctx.chat
+        : interceptorChat;
+    if (!Array.isArray(fullChat) || fullChat.length === 0) return;
 
-    this.archive.syncFromChat(activeChat, { stripTags: settings.stripTags });
+    this.archive.syncFromChat(fullChat, { stripTags: settings.stripTags });
     const { state } = ensureChatMemoryState(ctx.chatMetadata);
-    const projection = projectActiveTimeline(state, activeChat);
-    const windowPlan = computeEpochWindow(activeChat, projection, settings);
+    const projection = projectActiveTimeline(state, fullChat);
+    const windowPlan = computeEpochWindow(fullChat, projection, settings);
 
     let scoutBriefing = '';
     if (settings.scoutEnabled && windowPlan.hotStartFloor > 0) {
-      const latestUserMsg = findLatestUserMessageText(activeChat, settings.stripTags);
+      const latestUserMsg =
+        findLatestUserMessageText(fullChat, settings.stripTags) ||
+        findLatestUserMessageText(Array.isArray(interceptorChat) ? interceptorChat : [], settings.stripTags);
       this.isProbing = true;
       this.notify();
       try {
         const probeReport = await this.scout.probe({
           scopeId: getCurrentChatScopeId(ctx) || 'default',
-          chat: activeChat,
+          chat: fullChat,
           userInput: latestUserMsg,
           archive: this.archive,
           projection,
           hotStartFloor: windowPlan.hotStartFloor,
+          primaryCharName: ctx.name2 || '',
           maxSteps: settings.scoutMaxSteps,
           stripTags: settings.stripTags,
         });
@@ -297,7 +364,7 @@ export class ChronoWeaveEngine {
       };
     }
 
-    this.refreshContextProjection({ scoutBriefing, targetChat: activeChat });
+    this.refreshContextProjection({ scoutBriefing, targetChat: fullChat });
     this.notify();
   }
 
@@ -511,6 +578,7 @@ export class ChronoWeaveEngine {
       totalFloors: chat.length,
       indexedDocs: this.archive.size,
       isConsolidating: this.isConsolidating,
+      consolidationProgress: this.consolidationProgress || '',
       isProbing: this.isProbing,
       corrupted,
       settings,

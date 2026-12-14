@@ -13,6 +13,7 @@
 import { completeSidecarPrompt, parseLooseJsonObject } from './llm.js';
 import { buildScoutUserPrompt, SCOUT_SYSTEM_PROMPT } from './prompts.js';
 import { extractCleanMessageText } from './host.js';
+import { selectSceneScopedBeliefs } from './injector.js';
 import { hashTextFnv1a } from './tokenizer.js';
 
 export class SidecarScout {
@@ -48,6 +49,7 @@ export class SidecarScout {
       archive,
       projection,
       hotStartFloor = 0,
+      primaryCharName = '',
       maxSteps = 2,
       stripTags = ['think', 'thinking'],
       signal,
@@ -80,8 +82,14 @@ export class SidecarScout {
     const epochCatalogText = projection.activeEpochs
       .map((e) => `- [#${e.startFloor}–#${e.endFloor}] ${e.title}${e.timeSpan ? ` (${e.timeSpan})` : ''}：${e.summary}`)
       .join('\n');
-    const activeBeliefsText = projection.activeBeliefs
-      .slice(-24)
+    // 与尾部注入器使用完全一致的筛选集合：只有确实被注入给主模型的信念卡才展示给探针，杜绝超百楼卡片溢出时探针误判 sufficient
+    const scopedBeliefs = selectSceneScopedBeliefs(projection.activeBeliefs, {
+      recentSceneText: `${userInput}\n${recentHotText}`,
+      focusText: userInput,
+      primaryCharName,
+    });
+    const alignedBeliefs = [...scopedBeliefs.objective, ...scopedBeliefs.perspective];
+    const activeBeliefsText = alignedBeliefs
       .map((b) => `- [${b.holder === 'objective' ? '客观' : b.holder}] ${b.subject}·${b.topic}：${b.claim} (#${b.validFrom.floor})`)
       .join('\n');
     const openThreadsText = projection.openThreads
