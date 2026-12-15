@@ -12,7 +12,7 @@
 
 import { completeSidecarPrompt, parseLooseJsonObject } from './llm.js';
 import { buildConsolidationUserPrompt, CONSOLIDATION_SYSTEM_PROMPT } from './prompts.js';
-import { applyMemoryEvolution, projectActiveTimeline } from './store.js';
+import { applyMemoryEvolution, projectActiveTimeline, resolveBeliefCategory } from './store.js';
 import { extractCleanMessageText, getActiveSwipeId, isTrackableChatMessage } from './host.js';
 
 /**
@@ -149,7 +149,10 @@ export async function runMemoryConsolidation(params) {
   }
 
   const activeBeliefsForPrompt = projection.activeBeliefs
-    .map((b) => `- id="${b.id}" | [${b.holder}] ${b.subject} · ${b.topic}：${b.claim}${b.pinned ? ' [玩家已钉住，禁止覆盖]' : ''}`)
+    .map(
+      (b) =>
+        `- id="${b.id}" | [${resolveBeliefCategory(b)}|${b.holder}] ${b.subject} · ${b.topic}：${b.claim}${b.pinned ? ' [玩家已钉住，禁止覆盖]' : ''}`,
+    )
     .join('\n');
 
   const openThreadsForPrompt = projection.openThreads

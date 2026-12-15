@@ -335,6 +335,7 @@ export class ChronoWeaveEngine {
           hotStartFloor: windowPlan.hotStartFloor,
           primaryCharName: ctx.name2 || '',
           maxSteps: settings.scoutMaxSteps,
+          maxPromptEpochs: settings.maxPromptEpochs,
           stripTags: settings.stripTags,
         });
         scoutBriefing = probeReport.briefing || '';
@@ -381,7 +382,9 @@ export class ChronoWeaveEngine {
 
     syncArchivedFloorVisibility(chat, projection.effectiveFrozenUntilFloor, settings);
 
-    const epochsPrompt = compileEpochsPrompt(projection.activeEpochs);
+    const epochsPrompt = compileEpochsPrompt(projection.activeEpochs, {
+      maxEpochs: settings.maxPromptEpochs,
+    });
     const briefingPrompt = compileTailBriefingPrompt({
       projection,
       chat: Array.isArray(chat) ? chat : [],
@@ -459,13 +462,13 @@ export class ChronoWeaveEngine {
 
   /* ==================== 玩家手动编辑接口（供抽屉 UI 调用） ==================== */
 
-  upsertManualBelief({ id = null, subject, topic, claim, holder = 'objective', pinned = true }) {
+  upsertManualBelief({ id = null, category = 'fact', subject, topic, claim, holder = 'objective', pinned = true }) {
     const ctx = getHostContext();
     if (!ctx) return null;
     const { state } = ensureChatMemoryState(ctx.chatMetadata);
 
     if (id) {
-      const edited = editBeliefManually(state, id, { subject, topic, claim, holder, pinned });
+      const edited = editBeliefManually(state, id, { category, subject, topic, claim, holder, pinned });
       this._persistMetadata(ctx);
       this.refreshContextProjection();
       this.notify();
@@ -476,7 +479,7 @@ export class ChronoWeaveEngine {
       state,
       {
         allowOverridePinned: true,
-        beliefs: [{ subject, topic, claim, holder, pinned, floor: -1, swipeId: 0 }],
+        beliefs: [{ category, subject, topic, claim, holder, pinned, floor: -1, swipeId: 0 }],
       },
       { floor: -1, swipeId: 0, storyTime: '手动设定' },
       ctx.chat,

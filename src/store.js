@@ -16,6 +16,84 @@ import { getActiveSwipeId } from './host.js';
 
 export const METADATA_KEY = 'chronoweave';
 export const STORE_SCHEMA_VERSION = 1;
+export const BELIEF_CATEGORIES = Object.freeze(['fact', 'item', 'location']);
+
+/**
+ * 归一化显式信念分类标签；未指定或无法识别时返回 null 以便回退至语义推断。
+ * @param {any} rawCategory
+ * @returns {'fact' | 'item' | 'location' | null}
+ */
+export function normalizeBeliefCategory(rawCategory) {
+  if (typeof rawCategory !== 'string') return null;
+  const s = rawCategory.trim().toLowerCase();
+  if (!s) return null;
+  if (s === 'item' || s === 'items' || s === 'inventory' || s === '物品' || s === '器物' || s === '行囊' || s === '背包') {
+    return 'item';
+  }
+  if (s === 'location' || s === 'locations' || s === 'map' || s === 'place' || s === '地点' || s === '位置' || s === '地图' || s === '据点') {
+    return 'location';
+  }
+  if (s === 'fact' || s === 'status' || s === 'belief' || s === 'character' || s === '状态' || s === '信念' || s === '认知') {
+    return 'fact';
+  }
+  return null;
+}
+
+const LOCATION_TOPIC_RE = /(所在位置|当前位置|位置坐标|落脚点|当前住处|居住地|驻地|行程进度|位置与行程|所属区域|区域坐标|据点现况|地点现况)/u;
+const LOCATION_SUBJECT_RE = /^(当前所在地|当前位置)|(?:小院|客栈|驿馆|旧址|古渡|码头|茶社|茶栈|茶楼|山庄|府邸|医馆|当铺|钟表铺|废矿|古亭|书肆|刀庐)$/u;
+const LOCATION_HINT_TOPIC_RE = /(现况|位置|落脚|住处|布局|环境|区域|行程)/u;
+
+const ITEM_TOPIC_RE = /(随身.*器物|防身器物|随身兵刃|持有|存放|行囊|背包|信物|遗物|兵刃|武器|器物完好|贴身收|包袱)/u;
+const ITEM_SUBJECT_RE = /(怀表|钥匙|残页|账牌|底册|竹伞|油纸伞|折扇|短笛剑|铁笛|海棠簪|玉佩|银票|路引|歙砚|砚台|徽墨|松烟墨|夹袄|包袱|行囊|丹药|令牌|印信)/u;
+const NON_ITEM_PERSON_TOPIC_RE = /(关系|嫌疑|内鬼|判断|认知|决定|行程|伤势)/u;
+
+/**
+ * 解析一张信念卡的最终展示分类（兼容早期未写入 `category` 字段的 v1 存档卡片）。
+ * @param {any} belief
+ * @returns {'fact' | 'item' | 'location'}
+ */
+export function resolveBeliefCategory(belief) {
+  if (!belief || typeof belief !== 'object') return 'fact';
+  const explicit = normalizeBeliefCategory(belief.category);
+  if (explicit) return explicit;
+
+  const subject = String(belief.subject || '').trim();
+  const topic = String(belief.topic || '').trim();
+  const claim = String(belief.claim || '').trim();
+
+  if (
+    subject === '当前所在地' ||
+    LOCATION_TOPIC_RE.test(topic) ||
+    (LOCATION_SUBJECT_RE.test(subject) && LOCATION_HINT_TOPIC_RE.test(topic))
+  ) {
+    return 'location';
+  }
+
+  if (
+    ITEM_TOPIC_RE.test(topic) ||
+    (ITEM_SUBJECT_RE.test(subject) && !NON_ITEM_PERSON_TOPIC_RE.test(topic)) ||
+    (ITEM_SUBJECT_RE.test(topic) && /(收妥|收入|贴身|随身|锁于|别于腰间|揣在|包袱)/.test(claim))
+  ) {
+    return 'item';
+  }
+
+  return 'fact';
+}
+
+/**
+ * 判断某张地点卡是否代表主角团的「当前所在地 / 落脚点」（用于在地图页签顶部置顶或串联历史行踪链）。
+ * @param {any} belief
+ * @returns {boolean}
+ */
+export function isCurrentLocationBelief(belief) {
+  if (!belief || resolveBeliefCategory(belief) !== 'location') return false;
+  const subject = String(belief.subject || '').trim();
+  const topic = String(belief.topic || '').trim();
+  return (
+    subject === '当前所在地' ||
+    /(所在位置|当前位置|位置坐标|落脚点|当前住处|位置与行程|行程进度)/u.test(`${subject} ${topic}`)
+  );
+}
 
 export function createEmptyMemoryState() {
   return {
@@ -221,12 +299,20 @@ export function applyMemoryEvolution(state, delta, anchor = { floor: -1, swipeId
       if (!subject || !topic || !claim) continue;
 
       const holder = normalizeHolder(item.holder);
+      const category = normalizeBeliefCategory(item.category) || resolveBeliefCategory({ subject, topic, claim });
       const compositeKey = `${subject.toLowerCase()}\u0000${topic.toLowerCase()}\u0000${holder.toLowerCase()}`;
 
       // 定位要接替的旧信念（优先显式 supersedesId，其次同主体+同维度+同视角匹配）
       let targetOld = item.supersedesId ? activeById.get(String(item.supersedesId)) : null;
       if (!targetOld) {
         targetOld = activeByKey.get(compositeKey) || null;
+      }
+      // 若新卡为标准「当前所在地」客观坐标卡，自动接替旧版存档中可能存在的其他客观当前位置卡，保证当前坐标唯一
+      if (!targetOld && category === 'location' && holder === 'objective' && subject === '当前所在地') {
+        targetOld =
+          projection.activeBeliefs.find(
+            (b) => b.holder === 'objective' && !b.pinned && isCurrentLocationBelief(b),
+          ) || null;
       }
 
       // 若旧信念内容与新内容完全一致，跳过无意义重复写入
@@ -246,6 +332,7 @@ export function applyMemoryEvolution(state, delta, anchor = { floor: -1, swipeId
 
       const newBelief = {
         id: generateId('b'),
+        category,
         subject,
         topic,
         claim,
@@ -282,6 +369,7 @@ export function applyMemoryEvolution(state, delta, anchor = { floor: -1, swipeId
       // 创建一个轻量解除节点作为接替者，确保删楼回滚时解除动作也能自动回退！
       const retireNode = {
         id: generateId('b_end'),
+        category: resolveBeliefCategory(old),
         subject: old.subject,
         topic: old.topic,
         claim: '',
@@ -390,6 +478,8 @@ export function editBeliefManually(state, beliefId, patch) {
   const target = state.beliefs.find((b) => b && b.id === beliefId);
   if (!target) return null;
 
+  const nextCat = normalizeBeliefCategory(patch.category);
+  if (nextCat) target.category = nextCat;
   if (typeof patch.subject === 'string' && patch.subject.trim()) target.subject = patch.subject.trim();
   if (typeof patch.topic === 'string' && patch.topic.trim()) target.topic = patch.topic.trim();
   if (typeof patch.claim === 'string' && patch.claim.trim()) target.claim = patch.claim.trim();

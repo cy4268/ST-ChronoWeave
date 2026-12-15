@@ -18,6 +18,7 @@ import {
   PROMPT_KEYS,
   restoreHiddenFloors,
 } from './host.js';
+import { isCurrentLocationBelief, resolveBeliefCategory } from './store.js';
 import { tokenizeText } from './tokenizer.js';
 
 /**
@@ -59,24 +60,32 @@ export function syncArchivedFloorVisibility(chat, effectiveFrozenUntilFloor, set
 
 /**
  * 编译顶层稳定章节概览文本（幕内恒定）。
+ *
+ * - `maxEpochs > 0`（默认 `16`）：主模型顶层常驻最近 `maxEpochs` 章完整简介，更早章节不塞缩略残片，交由探针在相关时按需原样完整调出；
+ * - `maxEpochs <= 0`（填 `0`）：全量发送所有已冻结章节的完整简介，不设章数上限。
  */
-export function compileEpochsPrompt(activeEpochs) {
+export function compileEpochsPrompt(activeEpochs, { maxEpochs = 16 } = {}) {
   if (!Array.isArray(activeEpochs) || activeEpochs.length === 0) {
     return '';
   }
+  const parsed = maxEpochs === undefined || maxEpochs === null ? 16 : Number(maxEpochs);
+  const cap = Number.isFinite(parsed) && parsed > 0 ? Math.trunc(parsed) : 0;
+  const omittedCount = cap > 0 && activeEpochs.length > cap ? activeEpochs.length - cap : 0;
+  const residentEpochs = omittedCount > 0 ? activeEpochs.slice(-cap) : activeEpochs;
+
   const lines = [
     '<chronoweave_past_epochs>',
     '【前情章节脉络（早期楼层已折叠，以下为按时间顺序归档的核心经过）】',
   ];
-  const fullSummaryCutoff = Math.max(0, activeEpochs.length - 24);
-  for (let idx = 0; idx < activeEpochs.length; idx += 1) {
-    const ep = activeEpochs[idx];
+  if (omittedCount > 0) {
+    lines.push(
+      `（注：更早的 ${omittedCount} 幕归档章节未在顶层常驻，若当前话题涉及早期脉络，已由尾部记忆简报按需原样调出）`,
+    );
+  }
+  for (let idx = 0; idx < residentEpochs.length; idx += 1) {
+    const ep = residentEpochs[idx];
     const timeTag = ep.timeSpan ? ` | ${ep.timeSpan}` : '';
-    if (idx < fullSummaryCutoff) {
-      lines.push(`- [#${ep.startFloor}–#${ep.endFloor}${timeTag}] 《${ep.title}》`);
-    } else {
-      lines.push(`- [#${ep.startFloor}–#${ep.endFloor}${timeTag}] 《${ep.title}》：${ep.summary}`);
-    }
+    lines.push(`- [#${ep.startFloor}–#${ep.endFloor}${timeTag}] 《${ep.title}》：${ep.summary}`);
   }
   lines.push('</chronoweave_past_epochs>');
   return lines.join('\n');
@@ -125,8 +134,10 @@ export function selectSceneScopedBeliefs(
         else if (sceneTokenSet.has(tok)) ambientOverlap += 1;
       }
     }
+    const isCurrentLoc = isCurrentLocationBelief(b);
     const weight =
       (b.pinned ? 100 : 0) +
+      (isCurrentLoc ? 28 : 0) +
       (inFocus ? 32 : inScene ? 18 : 0) +
       Math.min(56, focusOverlap * 16 + ambientOverlap * 4) +
       Math.max(0, b.validFrom?.floor ?? 0) * 0.01;
@@ -196,10 +207,36 @@ export function compileTailBriefingPrompt({
   sections.push('【当前叙事状态与记忆备忘（仅供续写保持前后一致，请自然融入表演，勿在正文中机械播报条目）】');
 
   if (objective.length > 0) {
-    sections.push('■ 既成客观状态：');
+    const locCards = [];
+    const itemCards = [];
+    const factCards = [];
     for (const b of objective) {
-      const floorRef = b.validFrom?.floor >= 0 ? ` [#${b.validFrom.floor}]` : '';
-      sections.push(`- ${b.subject}（${b.topic}）：${b.claim}${floorRef}`);
+      const cat = resolveBeliefCategory(b);
+      if (cat === 'location') locCards.push(b);
+      else if (cat === 'item') itemCards.push(b);
+      else factCards.push(b);
+    }
+
+    if (locCards.length > 0) {
+      sections.push('■ 当前位置与关联据点：');
+      for (const b of locCards) {
+        const floorRef = b.validFrom?.floor >= 0 ? ` [#${b.validFrom.floor}]` : '';
+        sections.push(`- ${b.subject}（${b.topic}）：${b.claim}${floorRef}`);
+      }
+    }
+    if (itemCards.length > 0) {
+      sections.push('■ 随身与存放重要器物：');
+      for (const b of itemCards) {
+        const floorRef = b.validFrom?.floor >= 0 ? ` [#${b.validFrom.floor}]` : '';
+        sections.push(`- ${b.subject}（${b.topic}）：${b.claim}${floorRef}`);
+      }
+    }
+    if (factCards.length > 0) {
+      sections.push('■ 既成客观状态：');
+      for (const b of factCards) {
+        const floorRef = b.validFrom?.floor >= 0 ? ` [#${b.validFrom.floor}]` : '';
+        sections.push(`- ${b.subject}（${b.topic}）：${b.claim}${floorRef}`);
+      }
     }
   }
 

@@ -14,7 +14,7 @@ import { completeSidecarPrompt, parseLooseJsonObject } from './llm.js';
 import { buildScoutUserPrompt, SCOUT_SYSTEM_PROMPT } from './prompts.js';
 import { extractCleanMessageText } from './host.js';
 import { selectSceneScopedBeliefs } from './injector.js';
-import { hashTextFnv1a } from './tokenizer.js';
+import { hashTextFnv1a, tokenizeText } from './tokenizer.js';
 
 export class SidecarScout {
   constructor() {
@@ -51,6 +51,7 @@ export class SidecarScout {
       hotStartFloor = 0,
       primaryCharName = '',
       maxSteps = 2,
+      maxPromptEpochs = 0,
       stripTags = ['think', 'thinking'],
       signal,
     } = params;
@@ -68,8 +69,15 @@ export class SidecarScout {
       };
     }
 
-    // 2. 缓存门：同一聊天、同一热区边界、同一最新用户输入直接复用（防重生成反复扣费）
-    const cacheKey = `${scopeId}|${chat.length}|${hotStartFloor}|${hashTextFnv1a(userInput)}`;
+    const epochCap =
+      Number.isFinite(Number(maxPromptEpochs)) && Number(maxPromptEpochs) > 0
+        ? Math.trunc(Number(maxPromptEpochs))
+        : 0;
+    const allEpochs = Array.isArray(projection?.activeEpochs) ? projection.activeEpochs : [];
+    const omittedEpochCount = epochCap > 0 && allEpochs.length > epochCap ? allEpochs.length - epochCap : 0;
+
+    // 2. 缓存门：同一聊天、同一热区边界、同一常驻章数上限、同一最新用户输入直接复用（防重生成反复扣费）
+    const cacheKey = `${scopeId}|${chat.length}|${hotStartFloor}|cap:${epochCap}|${hashTextFnv1a(userInput)}`;
     if (this._lastCache && this._lastCache.key === cacheKey) {
       return {
         ...this._lastCache.result,
@@ -79,8 +87,12 @@ export class SidecarScout {
     }
 
     const recentHotText = buildRecentHotExcerpt(chat, hotStartFloor, stripTags);
-    const epochCatalogText = projection.activeEpochs
-      .map((e) => `- [#${e.startFloor}–#${e.endFloor}] ${e.title}${e.timeSpan ? ` (${e.timeSpan})` : ''}：${e.summary}`)
+    // 副 API 探针不携带世界书与人设预设，始终读取 100% 全量无缩略章节目录；若主模型设置了常驻章数上限，显式标出哪些早期章节对主模型未常驻
+    const epochCatalogText = allEpochs
+      .map((e, idx) => {
+        const nonResidentTag = idx < omittedEpochCount ? ' | 主模型未常驻' : '';
+        return `- [第 ${idx + 1} 章${nonResidentTag} | #${e.startFloor}–#${e.endFloor}] 《${e.title}》${e.timeSpan ? ` (${e.timeSpan})` : ''}：${e.summary}`;
+      })
       .join('\n');
     // 与尾部注入器使用完全一致的筛选集合：只有确实被注入给主模型的信念卡才展示给探针，杜绝超百楼卡片溢出时探针误判 sufficient
     const scopedBeliefs = selectSceneScopedBeliefs(projection.activeBeliefs, {
@@ -149,25 +161,43 @@ export class SidecarScout {
           return result;
         }
 
-        if (status === 'ready' && typeof decision.briefing === 'string' && decision.briefing.trim()) {
-          const citedFloors = extractCitedFloors(decision.briefing, collectedByFloor);
-          steps.push({
-            step: step + 1,
-            action: 'synthesize',
-            gap: String(decision.gap || ''),
-            hitFloors: citedFloors,
-          });
-          const result = {
-            triggered: true,
-            reason: decision.gap ? `补齐证据缺口：${decision.gap}` : '已完成跨楼层原话核实',
-            briefing: decision.briefing.trim(),
-            steps,
+        const requestedEpochNums = Array.isArray(decision.recallEpochs)
+          ? decision.recallEpochs.map((n) => Math.trunc(Number(n))).filter((n) => Number.isInteger(n) && n >= 1)
+          : [];
+
+        if (
+          status === 'ready' &&
+          ((typeof decision.briefing === 'string' && decision.briefing.trim()) ||
+            (omittedEpochCount > 0 && requestedEpochNums.length > 0))
+        ) {
+          const rawBriefing = typeof decision.briefing === 'string' ? decision.briefing.trim() : '';
+          const citedFloors = extractCitedFloors(rawBriefing, collectedByFloor);
+          const recalledEpochBlock = formatRecalledNonResidentEpochs({
+            allEpochs,
+            omittedEpochCount,
+            requestedEpochNums,
             citedFloors,
-            elapsedMs: Date.now() - startedAt,
-            fromCache: false,
-          };
-          this._lastCache = { key: cacheKey, result };
-          return result;
+          });
+          const mergedBriefing = [recalledEpochBlock, rawBriefing].filter(Boolean).join('\n\n');
+          if (mergedBriefing) {
+            steps.push({
+              step: step + 1,
+              action: 'synthesize',
+              gap: String(decision.gap || ''),
+              hitFloors: citedFloors,
+            });
+            const result = {
+              triggered: true,
+              reason: decision.gap ? `补齐证据缺口：${decision.gap}` : '已完成跨楼层脉络与原话核实',
+              briefing: mergedBriefing,
+              steps,
+              citedFloors,
+              elapsedMs: Date.now() - startedAt,
+              fromCache: false,
+            };
+            this._lastCache = { key: cacheKey, result };
+            return result;
+          }
         }
 
         // 执行原楼全文调阅（need_floors）
@@ -228,11 +258,18 @@ export class SidecarScout {
       // 步数达上限但已收集到有效原楼片段时，直接做确定性无损组装，不浪费已查到的证据
       if (collectedByFloor.size > 0) {
         const citedFloors = Array.from(collectedByFloor.keys()).sort((a, b) => a - b);
-        const fallbackBriefing = Array.from(collectedByFloor.entries())
+        const recalledEpochBlock = formatRecalledNonResidentEpochs({
+          allEpochs,
+          omittedEpochCount,
+          requestedEpochNums: [],
+          citedFloors,
+        });
+        const floorBlocks = Array.from(collectedByFloor.entries())
           .sort((a, b) => a[0] - b[0])
           .slice(0, 4)
           .map(([, block]) => block)
           .join('\n\n');
+        const fallbackBriefing = [recalledEpochBlock, floorBlocks].filter(Boolean).join('\n\n');
         const result = {
           triggered: true,
           reason: '探针步数封顶，直接呈递命中的原楼证据片段',
@@ -261,17 +298,25 @@ export class SidecarScout {
         ? archive.search(userInput, { chat, maxFloorExclusive: hotStartFloor, limit: 3, snippetChars: 280 })
         : [];
       const highConfidenceHits = localHits.filter((h) => h.score >= 2.2);
-      const fallbackBriefing = highConfidenceHits
+      const hitFloors = highConfidenceHits.map((h) => h.floor);
+      const recalledEpochBlock = formatRecalledNonResidentEpochs({
+        allEpochs,
+        omittedEpochCount,
+        requestedEpochNums: matchNonResidentEpochsByTokens(allEpochs, omittedEpochCount, userInput),
+        citedFloors: hitFloors,
+      });
+      const floorLines = highConfidenceHits
         .map((h) => `[#${h.floor} ${h.speaker}${h.storyTime ? ` · ${h.storyTime}` : ''}] ${h.snippet}`)
         .join('\n');
+      const fallbackBriefing = [recalledEpochBlock, floorLines].filter(Boolean).join('\n\n');
 
       return {
-        triggered: highConfidenceHits.length > 0,
+        triggered: Boolean(fallbackBriefing),
         reason: `探针副模型异常（${err?.message || '未知错误'}），已自动降级为本地 BM25 检索`,
         error: String(err?.message || err),
         briefing: fallbackBriefing,
         steps,
-        citedFloors: highConfidenceHits.map((h) => h.floor),
+        citedFloors: hitFloors,
         elapsedMs: Date.now() - startedAt,
         fromCache: false,
       };
@@ -304,4 +349,60 @@ function extractCitedFloors(briefingText, collectedByFloor) {
     for (const k of collectedByFloor.keys()) found.add(k);
   }
   return Array.from(found).sort((a, b) => a - b);
+}
+
+/**
+ * 当主模型开启了「常驻章节上限」且本轮命中更早的未常驻章节时，将该章完整无缩略简介原样调出注入尾部简报。
+ */
+function formatRecalledNonResidentEpochs({
+  allEpochs,
+  omittedEpochCount,
+  requestedEpochNums = [],
+  citedFloors = [],
+}) {
+  if (!Array.isArray(allEpochs) || omittedEpochCount <= 0) return '';
+  const pickedIndices = new Set();
+
+  for (const num of requestedEpochNums) {
+    const idx = num - 1;
+    if (idx >= 0 && idx < omittedEpochCount) pickedIndices.add(idx);
+  }
+  for (const floor of citedFloors) {
+    for (let idx = 0; idx < omittedEpochCount; idx += 1) {
+      const ep = allEpochs[idx];
+      if (ep && floor >= ep.startFloor && floor <= ep.endFloor) {
+        pickedIndices.add(idx);
+      }
+    }
+  }
+
+  if (pickedIndices.size === 0) return '';
+  const sorted = Array.from(pickedIndices).sort((a, b) => a - b).slice(0, 4);
+  const lines = ['【按需调出的早期完整章节脉络】'];
+  for (const idx of sorted) {
+    const ep = allEpochs[idx];
+    const timeTag = ep.timeSpan ? ` | ${ep.timeSpan}` : '';
+    lines.push(`- [#${ep.startFloor}–#${ep.endFloor}${timeTag}] 《${ep.title}》：${ep.summary}`);
+  }
+  return lines.join('\n');
+}
+
+function matchNonResidentEpochsByTokens(allEpochs, omittedEpochCount, queryText) {
+  if (!Array.isArray(allEpochs) || omittedEpochCount <= 0 || !queryText) return [];
+  const qTokens = new Set(tokenizeText(queryText, { forQuery: true }).filter((t) => t && t.length >= 2));
+  if (qTokens.size === 0) return [];
+  const scored = [];
+  for (let idx = 0; idx < omittedEpochCount; idx += 1) {
+    const ep = allEpochs[idx];
+    const docTokens = tokenizeText(`${ep.title || ''} ${(ep.keyEntities || []).join(' ')} ${ep.summary || ''}`, {
+      forQuery: true,
+    });
+    let hits = 0;
+    for (const tok of docTokens) {
+      if (qTokens.has(tok)) hits += 1;
+    }
+    if (hits >= 2) scored.push({ num: idx + 1, hits });
+  }
+  scored.sort((a, b) => b.hits - a.hits);
+  return scored.slice(0, 2).map((x) => x.num);
 }
