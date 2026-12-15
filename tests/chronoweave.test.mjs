@@ -7,7 +7,9 @@ import {
   applyMemoryEvolution,
   createEmptyMemoryState,
   ensureChatMemoryState,
+  isCurrentLocationBelief,
   projectActiveTimeline,
+  resolveBeliefCategory,
 } from '../src/store.js';
 import { computeEpochWindow, runMemoryConsolidation } from '../src/consolidator.js';
 import {
@@ -24,8 +26,14 @@ import {
 } from '../src/llm.js';
 import { SidecarScout } from '../src/scout.js';
 import { setHostContextOverride } from '../src/host.js';
-import { resetSettingsStateForTests } from '../src/settings.js';
+import { DEFAULT_SETTINGS, normalizeBounds, resetSettingsStateForTests } from '../src/settings.js';
 import { engine } from '../src/engine.js';
+import {
+  buildSpatialAtlasTree,
+  extractCleanPlaceName,
+  extractLocationHierarchySegments,
+  formatItemCompactLabel,
+} from '../src/ui.js';
 import { onActivate, onDisable, onInstall } from '../index.js';
 
 test('中文分词 + 双字滑窗兜底：复合词「青玉佩」能被子词「玉佩」精准召回，且剥离思维链', () => {
@@ -613,4 +621,356 @@ test('300 楼高上下文规模化护栏：大积压自适应分幕一次追平�
   setHostContextOverride(null);
   setLlmCompletionOverride(null);
   await engine.shutdown();
+});
+
+test('行囊背包与位置地图分类：支持显式 category、旧版 v1 卡片自动语义归类、当前位置唯一接替及删楼无损复活旧物与旧坐标', () => {
+  const chat = Array.from({ length: 12 }, (_, i) => ({
+    name: i % 2 === 0 ? '玩家' : '沈知遥',
+    is_user: i % 2 === 0,
+    is_system: false,
+    swipe_id: 0,
+    mes: `第 ${i} 楼正文`,
+  }));
+  const state = createEmptyMemoryState();
+
+  // 1. 先放入旧版未带 category 字段的 v1 卡片，验证向后兼容语义推断
+  applyMemoryEvolution(
+    state,
+    {
+      beliefs: [
+        { subject: '二人', topic: '临安落脚点', claim: '暂住临安城西归云客栈', holder: 'objective' },
+        { subject: '沈知遥', topic: '母亲遗留银怀表', claim: '已从东市永昌当铺赎回贴身收妥', holder: 'objective' },
+        { subject: '沈知遥', topic: '对内鬼判断', claim: '仍怀疑周主簿', holder: 'npc:沈知遥' },
+      ],
+    },
+    { floor: 2, swipeId: 0, storyTime: '九月初二' },
+    chat,
+  );
+
+  let proj = projectActiveTimeline(state, chat);
+  const legacyLoc = proj.activeBeliefs.find((b) => b.topic === '临安落脚点');
+  const legacyItem = proj.activeBeliefs.find((b) => b.topic === '母亲遗留银怀表');
+  const legacyFact = proj.activeBeliefs.find((b) => b.topic === '对内鬼判断');
+  assert.equal(resolveBeliefCategory(legacyLoc), 'location');
+  assert.equal(isCurrentLocationBelief(legacyLoc), true);
+  assert.equal(resolveBeliefCategory(legacyItem), 'item');
+  assert.equal(resolveBeliefCategory(legacyFact), 'fact');
+
+  // 2. 第 #6 楼获得新物品「白玉海棠簪」并转移到标准「当前所在地」（应自动接替旧版「二人 · 临安落脚点」！）
+  applyMemoryEvolution(
+    state,
+    {
+      beliefs: [
+        {
+          category: 'location',
+          subject: '当前所在地',
+          topic: '位置坐标',
+          claim: '淮南东路 › 扬州东关街 › 广陵古驿馆',
+          holder: 'objective',
+        },
+        {
+          category: 'location',
+          subject: '广陵盐号旧址',
+          topic: '淮南东路 › 扬州小秦淮',
+          claim: '朱门紧锁歇业半年',
+          holder: 'objective',
+        },
+        {
+          category: 'item',
+          subject: '白玉海棠簪',
+          topic: '沈知遥随身木匣',
+          claim: '拟交还表姐苏映雪的故人信物',
+          holder: 'objective',
+        },
+      ],
+    },
+    { floor: 6, swipeId: 0, storyTime: '十月十七' },
+    chat,
+  );
+
+  proj = projectActiveTimeline(state, chat);
+  const activeCurrentLocs = proj.activeBeliefs.filter((b) => isCurrentLocationBelief(b));
+  assert.equal(activeCurrentLocs.length, 1, '新「当前所在地」必须自动接替旧落脚点，保持当前位置唯一');
+  assert.ok(activeCurrentLocs[0].claim.includes('广陵古驿馆'));
+  assert.equal(
+    proj.supersededBeliefs.filter((b) => resolveBeliefCategory(b) === 'location' && b.claim.trim()).length,
+    1,
+    '旧落脚点应自动转入地图历史行踪足迹链',
+  );
+
+  // 3. 第 #10 楼将「白玉海棠簪」送还表姐（通过 retireBeliefIds 从行囊移除）
+  const hairpinCard = proj.activeBeliefs.find((b) => b.subject === '白玉海棠簪');
+  applyMemoryEvolution(
+    state,
+    { retireBeliefIds: [hairpinCard.id] },
+    { floor: 10, swipeId: 0, storyTime: '十一月初二' },
+    chat,
+  );
+
+  proj = projectActiveTimeline(state, chat);
+  assert.ok(!proj.activeBeliefs.some((b) => b.subject === '白玉海棠簪'), '送出的物品应从当前行囊自动消除');
+  assert.ok(
+    proj.supersededBeliefs.some((b) => b.subject === '白玉海棠簪' && b.claim.trim()),
+    '送出的物品应保留在历史旧物记录中',
+  );
+
+  // 验证尾部简报输出自然分组标题
+  const tailPrompt = compileTailBriefingPrompt({
+    projection: proj,
+    chat,
+    primaryCharName: '沈知遥',
+  });
+  assert.ok(tailPrompt.includes('■ 当前位置与关联据点：'), '尾部简报应包含位置分组');
+  assert.ok(tailPrompt.includes('■ 随身与存放重要器物：'), '尾部简报应包含器物分组');
+
+  // 4. 玩家删楼回档到 #8 楼（#10 送簪尚未发生）：白玉海棠簪必须自动无损回到行囊！再删回 #4 楼：位置自动退回临安归云客栈！
+  const chatAt8 = chat.slice(0, 9);
+  const projAt8 = projectActiveTimeline(state, chatAt8);
+  assert.ok(projAt8.activeBeliefs.some((b) => b.subject === '白玉海棠簪'), '删楼回退到送出前，白玉海棠簪应自动回到行囊');
+
+  const chatAt4 = chat.slice(0, 5);
+  const projAt4 = projectActiveTimeline(state, chatAt4);
+  const curAt4 = projAt4.activeBeliefs.find((b) => isCurrentLocationBelief(b));
+  assert.ok(curAt4 && curAt4.claim.includes('归云客栈'), '删楼回退到北上前，当前所在地应自动退回临安归云客栈');
+
+  // 5. 紧凑名牌提取器：确保入眼仅展示干净物品名与纯地名，不把人名或宠物名混作地名
+  const compactSword = formatItemCompactLabel({
+    subject: '墨恒',
+    topic: '随身防身器物',
+    claim: '现佩鲁老刀所赠『寒铁短笛剑·听雪』别于腰间',
+  });
+  assert.equal(compactSword.name, '寒铁短笛剑·听雪');
+  assert.equal(compactSword.sub, '墨恒随身');
+
+  assert.equal(
+    extractCleanPlaceName({
+      subject: '槐荫小院与三花猫煤球',
+      topic: '落脚点现况',
+      claim: '小院已重新住人',
+    }),
+    '槐荫小院',
+  );
+  assert.equal(
+    extractCleanPlaceName({
+      subject: '当前所在地',
+      topic: '位置坐标',
+      claim: '淮南东路 › 扬州东关街 › 广陵古驿馆（两进院落）',
+    }),
+    '扬州东关街 · 广陵古驿馆',
+  );
+});
+
+test('空间嵌套地图树：大地点包裹子地点与二级建筑房间、当前位置逐级高亮，且旧存档长句回忆不串城', () => {
+  const activeLocations = [
+    {
+      id: 'loc_school_root',
+      category: 'location',
+      subject: '星海中学',
+      topic: '顶层区域',
+      claim: '临海设立的封闭式寄宿高中，分教学区、生活区与运动场',
+      holder: 'objective',
+      validFrom: { floor: 1, swipeId: 0 },
+    },
+    {
+      id: 'loc_canteen_shop',
+      category: 'location',
+      subject: '校内小卖铺',
+      topic: '星海中学',
+      claim: '位于礼堂西侧树荫下，售卖冰镇汽水、菠萝包与记事本',
+      holder: 'objective',
+      validFrom: { floor: 3, swipeId: 0 },
+    },
+    {
+      id: 'loc_building_1',
+      category: 'location',
+      subject: '第一教学楼',
+      topic: '星海中学',
+      claim: '五层红砖老楼，走廊尽头铁门通往天台',
+      holder: 'objective',
+      validFrom: { floor: 4, swipeId: 0 },
+    },
+    {
+      id: 'loc_room_203',
+      category: 'location',
+      subject: '高二(3)班教室',
+      topic: '星海中学 › 第一教学楼',
+      claim: '靠窗倒数第二排为主角座位，抽屉里藏着旧磁带',
+      holder: 'objective',
+      validFrom: { floor: 5, swipeId: 0 },
+    },
+    {
+      id: 'loc_rooftop',
+      category: 'location',
+      subject: '楼顶天台',
+      topic: '星海中学 › 第一教学楼',
+      claim: '午休时常无人打扰，锈锁已被偷偷配出钥匙',
+      holder: 'objective',
+      validFrom: { floor: 8, swipeId: 0 },
+    },
+    {
+      id: 'loc_current_hero',
+      category: 'location',
+      subject: '当前所在地',
+      topic: '位置坐标',
+      claim: '星海中学 › 第一教学楼 › 楼顶天台（晚自习前吹海风）',
+      holder: 'objective',
+      validFrom: { floor: 9, swipeId: 0 },
+    },
+  ];
+
+  const superseded = [
+    {
+      id: 'loc_old_jinling',
+      subject: '墨恒与沈知遥',
+      topic: '所在位置与落脚点',
+      claim: '十一月初八抵金陵下关码头，初九起住夫子庙贡院街状元境客栈；白玉海棠簪此前已在二十四桥交还苏映雪。',
+      holder: 'objective',
+      validFrom: { floor: 179, swipeId: 0 },
+    },
+  ];
+
+  const atlas = buildSpatialAtlasTree(activeLocations, superseded);
+
+  assert.deepEqual(atlas.currentPath, ['星海中学', '第一教学楼', '楼顶天台']);
+  assert.equal(atlas.zones.length, 2, '应生成「星海中学」与历史「金陵城」两个顶层大地点容器');
+
+  const schoolZone = atlas.zones[0];
+  assert.equal(schoolZone.name, '星海中学', '包含当前位置的顶层大地点应排在首位');
+  assert.equal(schoolZone.containsCurrent, true, '外层大地点「星海中学」应标记为当前所在区域');
+  assert.equal(schoolZone.children.length, 2, '「星海中学」下应包含「第一教学楼」与「校内小卖铺」两个直属子节点');
+
+  const buildingNode = schoolZone.children.find((c) => c.name === '第一教学楼');
+  const shopNode = schoolZone.children.find((c) => c.name === '校内小卖铺');
+  assert.ok(buildingNode, '应存在二级容器「第一教学楼」');
+  assert.ok(shopNode && shopNode.children.length === 0, '「校内小卖铺」应作为星海中学内部的直属子地点');
+  assert.equal(buildingNode.containsCurrent, true, '二级建筑「第一教学楼」应联动点亮当前所在状态');
+  assert.equal(buildingNode.children.length, 2, '「第一教学楼」内部应包裹「楼顶天台」与「高二(3)班教室」');
+
+  const rooftopNode = buildingNode.children.find((c) => c.name === '楼顶天台');
+  assert.ok(rooftopNode && rooftopNode.isCurrentExact, '三级节点「楼顶天台」应精准标记为当前在此');
+  assert.equal(rooftopNode.belief.id, 'loc_rooftop', '点击「楼顶天台」应优先打开其专属地点详情而非坐标简句');
+
+  const jinlingZone = atlas.zones.find((z) => z.name === '金陵城');
+  assert.ok(jinlingZone, '提及前站二十四桥的金陵落脚点必须精准归入「金陵城」而非误归入扬州');
+  assert.equal(jinlingZone.children[0].name, '夫子庙贡院街状元境客栈');
+
+  assert.deepEqual(
+    extractLocationHierarchySegments(shopNode.belief),
+    ['星海中学', '校内小卖铺'],
+  );
+  assert.ok(atlas.allFolderPaths.includes('星海中学 › 第一教学楼'), '父路径自动补全应包含二级建筑完整路径');
+});
+
+test('章节脉络零缩略与可选常驻上限：默认超过 24 章仍保留全部完整简介，设置 maxPromptEpochs 后超限早期章节由探针按需原样完整调出', async () => {
+  // 构造 30 个已归档章节（超过原先 24 章分界线），每章覆盖 10 楼（#0..#299），再加 10 楼热区（#300..#309）
+  const chat = Array.from({ length: 310 }, (_, i) => ({
+    name: i % 2 === 0 ? '墨恒' : '沈知遥',
+    is_user: i % 2 === 0,
+    is_system: false,
+    swipe_id: 0,
+    mes: i === 5 ? '钟表铺夹层里藏着半封火漆密信，信末画着双鹤暗纹。' : `第 ${i} 楼剧情推进文本`,
+  }));
+
+  const state = createEmptyMemoryState();
+  for (let epIdx = 0; epIdx < 30; epIdx += 1) {
+    const startFloor = epIdx * 10;
+    const endFloor = startFloor + 9;
+    applyMemoryEvolution(
+      state,
+      {
+        epoch: {
+          startFloor,
+          endFloor,
+          endSwipeId: 0,
+          title: `第${epIdx + 1}幕标题`,
+          timeSpan: `第${epIdx + 1}旬`,
+          summary:
+            epIdx === 0
+              ? '第一章完整无缩略因果简介：钟表铺寻得双鹤火漆密信并于黑水巷击退伏兵。'
+              : `第${epIdx + 1}章完整无缩略因果简介文本。`,
+          keyEntities: epIdx === 0 ? ['钟表铺', '双鹤火漆密信'] : [`地标_${epIdx + 1}`],
+        },
+      },
+      { floor: endFloor, swipeId: 0 },
+      chat,
+    );
+  }
+
+  const projection = projectActiveTimeline(state, chat);
+  assert.equal(projection.activeEpochs.length, 30);
+  assert.equal(DEFAULT_SETTINGS.maxPromptEpochs, 16, '出厂默认主 AI 常驻章节上限应为 16');
+  assert.equal(normalizeBounds({ maxPromptEpochs: 0 }).maxPromptEpochs, 0, '显式填 0 必须保留为 0（全量不限），不能误回退为 16');
+
+  // 0. 默认不传参（即出厂默认 maxEpochs = 16）：30 章中仅常驻最近 16 章（第 15~30 章）完整简介，前 14 章交由探针按需调出
+  const defaultEpochsPrompt = compileEpochsPrompt(projection.activeEpochs);
+  assert.ok(!defaultEpochsPrompt.includes('第14幕标题'), '出厂默认 16 章上限下，第 1~14 章不占主 AI 常驻槽');
+  assert.ok(
+    defaultEpochsPrompt.includes('第15章完整无缩略因果简介文本。') &&
+      defaultEpochsPrompt.includes('第30章完整无缩略因果简介文本。'),
+    '出厂默认常驻的最近 16 章全部保留完整简介',
+  );
+
+  // 1. 显式填 maxEpochs = 0：30 章全部保留完整简介，第 1 章绝不被砍成纯标题
+  const fullEpochsPrompt = compileEpochsPrompt(projection.activeEpochs, { maxEpochs: 0 });
+  assert.ok(
+    fullEpochsPrompt.includes('第一章完整无缩略因果简介：钟表铺寻得双鹤火漆密信并于黑水巷击退伏兵。'),
+    '默认 0（全量不限）时，超过 24 章的第 1 章也必须保留 100% 完整简介，不得缩略为纯标题',
+  );
+  assert.ok(
+    fullEpochsPrompt.includes('第30章完整无缩略因果简介文本。'),
+    '最新第 30 章也保留完整简介',
+  );
+
+  // 2. 开启可选上限 maxEpochs = 4：主模型顶层仅常驻最近 4 章（第 27~30 章）完整简介，不塞残缺标题
+  const cappedEpochsPrompt = compileEpochsPrompt(projection.activeEpochs, { maxEpochs: 4 });
+  assert.ok(!cappedEpochsPrompt.includes('第1幕标题'), '超限早期章节不应在主模型顶层塞残缺纯标题');
+  assert.ok(
+    cappedEpochsPrompt.includes('第27章完整无缩略因果简介文本。') &&
+      cappedEpochsPrompt.includes('第30章完整无缩略因果简介文本。'),
+    '常驻的最近 4 章均保留完整无缩略简介',
+  );
+  assert.ok(cappedEpochsPrompt.includes('更早的 26 幕归档章节未在顶层常驻'));
+
+  // 3. 副 API 探针：仍接收全部 30 章完整简介并标注「主模型未常驻」，且命中 #5 楼或指定 recallEpochs 时把第 1 章完整简介原样调出
+  const archive = new RawArchiveIndex();
+  archive.syncFromChat(chat);
+  const scout = new SidecarScout();
+
+  let seenScoutPrompt = '';
+  setLlmCompletionOverride(async ({ userPrompt }) => {
+    seenScoutPrompt = userPrompt;
+    return JSON.stringify({
+      status: 'ready',
+      gap: '需调回第一章钟表铺密信背景与第 5 楼原话',
+      queries: [],
+      readFloors: [],
+      recallEpochs: [1],
+      briefing: '- 钟表铺夹层曾搜出画有双鹤暗纹的半封火漆密信 [#5]。',
+    });
+  });
+
+  const probeRes = await scout.probe({
+    scopeId: 'cap-recall-test',
+    chat,
+    userInput: '咱们最开始在钟表铺找到的那封密信是什么来历？',
+    archive,
+    projection,
+    hotStartFloor: 300,
+    maxSteps: 2,
+    maxPromptEpochs: 4,
+  });
+
+  assert.ok(
+    seenScoutPrompt.includes('[第 1 章 | 主模型未常驻 | #0–#9]') &&
+      seenScoutPrompt.includes('第一章完整无缩略因果简介：钟表铺寻得双鹤火漆密信并于黑水巷击退伏兵。'),
+    '副 API 探针必须始终读到第 1 章的完整无缩略简介并获知其对主模型未常驻',
+  );
+  assert.equal(probeRes.triggered, true);
+  assert.ok(
+    probeRes.briefing.includes('【按需调出的早期完整章节脉络】') &&
+      probeRes.briefing.includes('第一章完整无缩略因果简介：钟表铺寻得双鹤火漆密信并于黑水巷击退伏兵。'),
+    '探针返回的尾部简报必须把未常驻的第 1 章完整无缩略简介原样调回给主模型',
+  );
+
+  setLlmCompletionOverride(null);
 });
