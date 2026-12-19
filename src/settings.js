@@ -35,6 +35,15 @@ export const DEFAULT_SETTINGS = Object.freeze({
     maxTokens: 2200,
     timeoutSec: 60,
   },
+  /** 可选：原楼语义向量混合检索（默认预填硅基流动千问 Embedding，开启后与本地 BM25 执行 RRF 双路融合） */
+  embedding: {
+    enabled: false,
+    url: 'https://api.siliconflow.cn/v1',
+    apiKey: '',
+    model: 'Qwen/Qwen3-Embedding-8B',
+    minSimilarity: 0.25,
+    timeoutSec: 45,
+  },
   /** 冻结章节概览注入深度（高于热区上限水位即可置顶于可见聊天历史之上，避免 9999 触发 ST 逐层空循环） */
   epochDepth: 120,
   /** 主模型顶层常驻章节上限（默认 16 = 主模型常驻最近 16 章完整简介，更早章节由探针按需原样调出；0 = 全量常驻不限） */
@@ -101,6 +110,17 @@ export function normalizeBounds(raw) {
       timeoutSec: Math.max(5, Math.min(300, Math.trunc(Number(s.customApi.timeoutSec) || 60))),
     };
   }
+  if (isPlainObject(s.embedding)) {
+    const rawSim = Number(s.embedding.minSimilarity);
+    s.embedding = {
+      enabled: Boolean(s.embedding.enabled),
+      url: String(s.embedding.url ?? 'https://api.siliconflow.cn/v1').trim() || 'https://api.siliconflow.cn/v1',
+      apiKey: String(s.embedding.apiKey ?? '').trim(),
+      model: String(s.embedding.model ?? 'Qwen/Qwen3-Embedding-8B').trim() || 'Qwen/Qwen3-Embedding-8B',
+      minSimilarity: Number.isFinite(rawSim) ? Math.max(0.1, Math.min(0.95, rawSim)) : 0.25,
+      timeoutSec: Math.max(5, Math.min(180, Math.trunc(Number(s.embedding.timeoutSec) || 45))),
+    };
+  }
   return s;
 }
 
@@ -143,6 +163,9 @@ export function updateSettings(ctx, patch) {
       customApi: isPlainObject(patch?.customApi)
         ? { ...current.customApi, ...patch.customApi }
         : current.customApi,
+      embedding: isPlainObject(patch?.embedding)
+        ? { ...current.embedding, ...patch.embedding }
+        : current.embedding,
     },
     DEFAULT_SETTINGS,
   );

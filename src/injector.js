@@ -18,7 +18,7 @@ import {
   PROMPT_KEYS,
   restoreHiddenFloors,
 } from './host.js';
-import { isCurrentLocationBelief, resolveBeliefCategory } from './store.js';
+import { isCurrentLocationBelief, normalizeBeliefVeracity, resolveBeliefCategory } from './store.js';
 import { tokenizeText } from './tokenizer.js';
 
 /**
@@ -167,6 +167,71 @@ export function selectSceneScopedBeliefs(
 }
 
 /**
+ * 挑选需要注入「近期已了结事项（反向防重提记忆）」的已办结约定与伏笔：
+ * 1. 最近 `recentWindowFloors`（默认 120 楼，约 3~4 幕）内刚办结的事项优先入选，防止原楼刚滑出热区后主 AI 惯性重复催办；
+ * 2. 更早办结的旧事项平时自动休眠不占空间，一旦本轮对话词元重新提及该话题则即时唤醒防失忆重提。
+ */
+export function selectRecentResolvedThreads(
+  resolvedThreads,
+  { currentFloor = 0, focusText = '', recentSceneText = '', recentWindowFloors = 120, maxItems = 4 } = {},
+) {
+  if (!Array.isArray(resolvedThreads) || resolvedThreads.length === 0) return [];
+
+  const focusTokens = new Set(
+    tokenizeText(focusText, { forQuery: true }).filter((tok) => tok && tok.length >= 2),
+  );
+  const sceneTokens = new Set(
+    tokenizeText(recentSceneText, { forQuery: true }).filter((tok) => tok && tok.length >= 2),
+  );
+
+  const candidates = [];
+  for (const t of resolvedThreads) {
+    if (!t || !t.title) continue;
+    const resFloor = typeof t.resolvedAt?.floor === 'number' ? t.resolvedAt.floor : -1;
+    // 手动办结（floor === -1）视为当前最新办结
+    const effectiveFloor = resFloor < 0 ? currentFloor : resFloor;
+    const ageFloors = Math.max(0, currentFloor - effectiveFloor);
+    const isRecent = resFloor < 0 || ageFloors <= recentWindowFloors;
+
+    let focusHits = 0;
+    let sceneHits = 0;
+    if (focusTokens.size > 0 || sceneTokens.size > 0) {
+      const threadTokens = new Set(
+        tokenizeText(`${t.title || ''} ${t.detail || ''} ${t.resolvedAt?.outcome || ''}`, {
+          forQuery: true,
+        }).filter((tok) => tok && tok.length >= 2),
+      );
+      for (const tok of threadTokens) {
+        if (focusTokens.has(tok)) focusHits += 1;
+        else if (sceneTokens.has(tok)) sceneHits += 1;
+      }
+    }
+
+    if (!isRecent && focusHits === 0 && sceneHits < 2) {
+      continue;
+    }
+
+    const weight =
+      focusHits * 25 +
+      sceneHits * 8 +
+      (isRecent ? Math.max(2, 30 - ageFloors * 0.2) : 0) +
+      effectiveFloor * 0.01;
+    candidates.push({ thread: t, weight });
+  }
+
+  candidates.sort((a, b) => b.weight - a.weight);
+  return candidates.slice(0, Math.max(1, maxItems)).map((x) => x.thread);
+}
+
+function formatVeracityPrefix(belief) {
+  const v = normalizeBeliefVeracity(belief?.veracity);
+  if (v === 'rumor') return '【传闻未证实】';
+  if (v === 'lie') return '【受谎言误导认知】';
+  if (v === 'dream') return '【梦境/幻觉余波（非现实发生）】';
+  return '';
+}
+
+/**
  * 编译尾部动态上下文简报（自然叙事备忘录风格，避免机械电子表格破坏小说文风）。
  */
 export function compileTailBriefingPrompt({
@@ -197,9 +262,20 @@ export function compileTailBriefingPrompt({
     primaryCharName,
   });
   const openThreads = projection.openThreads.slice(-10);
+  const recentResolved = selectRecentResolvedThreads(projection.resolvedThreads, {
+    currentFloor: chat.length,
+    focusText,
+    recentSceneText,
+  });
   const cleanScout = String(scoutBriefing || '').trim();
 
-  if (objective.length === 0 && perspective.length === 0 && openThreads.length === 0 && !cleanScout) {
+  if (
+    objective.length === 0 &&
+    perspective.length === 0 &&
+    openThreads.length === 0 &&
+    recentResolved.length === 0 &&
+    !cleanScout
+  ) {
     return '';
   }
 
@@ -235,16 +311,18 @@ export function compileTailBriefingPrompt({
       sections.push('■ 既成客观状态：');
       for (const b of factCards) {
         const floorRef = b.validFrom?.floor >= 0 ? ` [#${b.validFrom.floor}]` : '';
-        sections.push(`- ${b.subject}（${b.topic}）：${b.claim}${floorRef}`);
+        const vTag = formatVeracityPrefix(b);
+        sections.push(`- ${vTag}${b.subject}（${b.topic}）：${b.claim}${floorRef}`);
       }
     }
   }
 
   if (perspective.length > 0) {
-    sections.push('■ 角色主观认知防穿帮边界（硬约束：角色言行与推理只能基于其自身知晓的信息；凡标注某角色「不知情/仍以为」的事项，哪怕上方客观状态另有真相，该角色也绝不可未卜先知）：');
+    sections.push('■ 角色主观认知防穿帮边界（硬约束：角色言行与推理只能基于其自身知晓的信息；凡标注某角色「不知情/仍以为/传闻/梦境」的事项，哪怕上方客观状态另有真相，该角色也绝不可未卜先知，且梦境幻觉与未证实传闻绝不可当作客观现实）：');
     for (const b of perspective) {
       const floorRef = b.validFrom?.floor >= 0 ? ` [#${b.validFrom.floor}]` : '';
-      sections.push(`- 仅「${b.holderName}」视角｜${b.subject}（${b.topic}）：${b.claim}${floorRef}`);
+      const vTag = formatVeracityPrefix(b);
+      sections.push(`- 仅「${b.holderName}」视角｜${vTag}${b.subject}（${b.topic}）：${b.claim}${floorRef}`);
     }
   }
 
@@ -255,6 +333,16 @@ export function compileTailBriefingPrompt({
       const label = kindLabel[t.kind] || '伏笔';
       const detail = t.detail ? ` —— ${t.detail}` : '';
       sections.push(`- [${label}] ${t.title}${detail}`);
+    }
+  }
+
+  if (recentResolved.length > 0) {
+    sections.push('■ 近期已了结事项（均已履行或作废，切勿再作为未完成待办重提或催促）：');
+    for (const t of recentResolved) {
+      const resFloor = t.resolvedAt?.floor;
+      const floorRef = typeof resFloor === 'number' && resFloor >= 0 ? ` [#${resFloor}]` : '';
+      const outcome = t.resolvedAt?.outcome ? ` —— ${t.resolvedAt.outcome}` : '';
+      sections.push(`- [已办结] ${t.title}${outcome}${floorRef}`);
     }
   }
 

@@ -11,11 +11,17 @@
  * - 点击任意条目在抽屉内平滑滑出二级「详情与编辑层（Detail Sheet）」，支持 Esc 逐级关闭与窄屏安全区适配。
  */
 
+import {
+  fetchEmbeddingModels,
+  normalizeEmbeddingBaseUrl,
+  RECOMMENDED_EMBEDDING_MODELS,
+} from './embedding.js';
 import { getHostContext } from './host.js';
 import { fetchSidecarModels, normalizeOpenAiBaseUrl } from './llm.js';
-import { isCurrentLocationBelief, resolveBeliefCategory } from './store.js';
+import { isCurrentLocationBelief, normalizeBeliefVeracity, resolveBeliefCategory } from './store.js';
 
 const MODEL_CACHE_STORAGE_KEY = 'chronoweave_models_cache_v1';
+const EMBED_MODEL_CACHE_STORAGE_KEY = 'chronoweave_embed_models_cache_v1';
 
 const SHADOW_CSS = `
 :host {
@@ -1280,6 +1286,7 @@ export class ChronoWeaveDrawerUI {
     this.showSuperseded = false;
     this.showPastItems = false;
     this.showFootprints = false;
+    this.showResolvedThreads = false;
     this.collapsedZones = new Set();
 
     /**
@@ -1295,6 +1302,7 @@ export class ChronoWeaveDrawerUI {
 
     this.manualQuery = '';
     this.manualHits = null;
+    this.isManualSearching = false;
     this.actionFeedback = '';
     this.settingsDraft = null;
     this.advancedSettingsOpen = false;
@@ -1303,6 +1311,12 @@ export class ChronoWeaveDrawerUI {
     this.fetchedModelsUrl = '';
     this.modelFilterText = '';
     this.modelFetchStatus = null;
+
+    this.isFetchingEmbedModels = false;
+    this.fetchedEmbedModels = [];
+    this.fetchedEmbedModelsUrl = '';
+    this.embedModelFilterText = '';
+    this.embedStatus = null;
 
     this._unsubscribe = null;
     this._onKeyDown = (e) => {
@@ -1598,6 +1612,12 @@ export class ChronoWeaveDrawerUI {
     const perspTag = isPersp
       ? `<span class="cw-tag cw-tag-persp">${escapeHtml(b.holder.slice(4))}</span>`
       : '';
+    const veracity = normalizeBeliefVeracity(b.veracity);
+    const veracityMap = { rumor: '传闻', lie: '误导', dream: '梦境' };
+    const veracityTag =
+      veracity !== 'fact' && veracityMap[veracity]
+        ? `<span class="cw-tag cw-tag-pin" title="非确凿客观事实（${veracityMap[veracity]}）">${veracityMap[veracity]}</span>`
+        : '';
     const pinDot = b.pinned ? '<span class="cw-dot cw-dot-pin" title="已钉住"></span>' : '';
     const fNum = b.validFrom?.floor;
     const floorText = typeof fNum === 'number' && fNum >= 0 ? `#${fNum}` : '';
@@ -1612,6 +1632,7 @@ export class ChronoWeaveDrawerUI {
         <span class="cw-row-sub">${escapeHtml(b.claim)}</span>
       </div>
       <div class="cw-row-right">
+        ${veracityTag}
         ${perspTag}
         ${floorText ? `<span class="cw-mono-stamp">${floorText}</span>` : ''}
         <span class="cw-chevron">›</span>
@@ -1925,16 +1946,25 @@ export class ChronoWeaveDrawerUI {
     return btn;
   }
 
-  /* ==================== Tab 4：章节（单行伏笔清单 + 单行章节目录） ==================== */
+  /* ==================== Tab 4：章节（单行伏笔清单 + 已办结防重提记录 + 单行章节目录） ==================== */
   _renderEpochsTab(container, vm, remainToFreeze) {
-    const { openThreads, activeEpochs } = vm.projection;
+    const { openThreads, resolvedThreads = [], activeEpochs } = vm.projection;
     const kindMap = { promise: '约定', mystery: '悬念', threat: '隐患', goal: '目标' };
 
     const threadHead = document.createElement('div');
     threadHead.className = 'cw-section-head';
     threadHead.innerHTML = `
       <span>未决约定与伏笔 (${openThreads.length})</span>
-      <button type="button" class="cw-btn cw-btn-ghost" data-action="new-thread" style="min-height:24px;padding:2px 7px;">+ 记一条</button>
+      <div style="display:flex;gap:5px;">
+        ${
+          resolvedThreads.length > 0
+            ? `<button type="button" class="cw-btn cw-btn-ghost" data-action="toggle-resolved-threads" style="min-height:24px;padding:2px 7px;">${
+                this.showResolvedThreads ? '收起已办结' : `已办结 (${resolvedThreads.length})`
+              }</button>`
+            : ''
+        }
+        <button type="button" class="cw-btn cw-btn-ghost" data-action="new-thread" style="min-height:24px;padding:2px 7px;">+ 记一条</button>
+      </div>
     `;
     container.appendChild(threadHead);
 
@@ -1966,6 +1996,40 @@ export class ChronoWeaveDrawerUI {
         threadGroup.appendChild(row);
       }
       container.appendChild(threadGroup);
+    }
+
+    if (this.showResolvedThreads && resolvedThreads.length > 0) {
+      const resHead = document.createElement('div');
+      resHead.className = 'cw-section-head';
+      resHead.innerHTML = `
+        <span>已办结事项（近期办结项自动注入防重提 · 共 ${resolvedThreads.length} 条）</span>
+      `;
+      container.appendChild(resHead);
+
+      const resGroup = document.createElement('section');
+      resGroup.className = 'cw-list-group';
+      for (const t of resolvedThreads.slice().reverse()) {
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = 'cw-row is-history';
+        row.dataset.inspectThread = t.id;
+        const rf = t.resolvedAt?.floor;
+        row.innerHTML = `
+          <div class="cw-row-main">
+            <div class="cw-row-title-line">
+              <span class="cw-tag">已办结</span>
+              <span class="cw-row-title">${escapeHtml(t.title)}</span>
+            </div>
+            ${t.resolvedAt?.outcome ? `<span class="cw-row-sub">${escapeHtml(t.resolvedAt.outcome)}</span>` : ''}
+          </div>
+          <div class="cw-row-right">
+            ${typeof rf === 'number' && rf >= 0 ? `<span class="cw-mono-stamp">#${rf}</span>` : ''}
+            <span class="cw-chevron">›</span>
+          </div>
+        `;
+        resGroup.appendChild(row);
+      }
+      container.appendChild(resGroup);
     }
 
     const epochCap =
@@ -2017,28 +2081,34 @@ export class ChronoWeaveDrawerUI {
     }
   }
 
-  /* ==================== Tab 5：探针（全文直搜 + 简洁探针记录） ==================== */
+  /* ==================== Tab 5：探针（双路混合直搜 + 简洁探针记录） ==================== */
   _renderScoutTab(container, vm) {
+    const searchPlaceholder = vm.vectorEnabled
+      ? `双路混合检索：支持原词或同义词（分词 ${vm.indexedDocs} 楼 · 向量 ${vm.vectorDocs} 楼）…`
+      : `搜人名、器物或台词残片（已索引 ${vm.indexedDocs} 楼）…`;
     const searchForm = document.createElement('form');
     searchForm.className = 'cw-search-bar';
     searchForm.dataset.form = 'search';
     searchForm.innerHTML = `
-      <input class="cw-input" name="query" value="${escapeHtml(this.manualQuery)}" placeholder="搜人名、器物或台词残片（已索引 ${vm.indexedDocs} 楼）…" />
-      <button type="submit" class="cw-btn cw-btn-primary">搜索</button>
+      <input class="cw-input" name="query" value="${escapeHtml(this.manualQuery)}" placeholder="${escapeHtml(searchPlaceholder)}" />
+      <button type="submit" class="cw-btn cw-btn-primary" ${this.isManualSearching ? 'disabled' : ''}>${this.isManualSearching ? '检索中…' : '搜索'}</button>
     `;
     container.appendChild(searchForm);
 
     if (Array.isArray(this.manualHits)) {
       const hitHead = document.createElement('div');
       hitHead.className = 'cw-section-head';
-      hitHead.innerHTML = `<span>检索结果 (${this.manualHits.length})</span>`;
+      hitHead.innerHTML = `
+        <span>检索结果 (${this.manualHits.length})</span>
+        <span>${vm.vectorEnabled ? '分词 + 向量 RRF 双路融合' : '本地 BM25 分词'}</span>
+      `;
       container.appendChild(hitHead);
 
       if (this.manualHits.length === 0) {
         const empty = document.createElement('div');
         empty.className = 'cw-empty';
         empty.style.padding = '16px 12px';
-        empty.textContent = '未在当前时间线的原楼中找到匹配词项。';
+        empty.textContent = '未在当前时间线的原楼中找到匹配内容。';
         container.appendChild(empty);
       } else {
         const hitGroup = document.createElement('section');
@@ -2048,12 +2118,19 @@ export class ChronoWeaveDrawerUI {
           row.type = 'button';
           row.className = 'cw-row';
           row.dataset.inspectHit = String(idx);
+          const matchBadge =
+            h.matchSource === 'hybrid'
+              ? `<span class="cw-tag cw-tag-loc" title="分词与语义向量双路共同命中（余弦相似度 ${h.similarity}）">双路 ${h.similarity}</span>`
+              : h.matchSource === 'vector'
+                ? `<span class="cw-tag cw-tag-persp" title="纯向量语义召回（余弦相似度 ${h.similarity}）">语义 ${h.similarity}</span>`
+                : '';
           row.innerHTML = `
             <div class="cw-row-main">
               <span class="cw-row-title">${escapeHtml(h.speaker)}</span>
               <span class="cw-row-sub">${escapeHtml(h.snippet)}</span>
             </div>
             <div class="cw-row-right">
+              ${matchBadge}
               <span class="cw-mono-stamp">#${h.floor}</span>
               <span class="cw-chevron">›</span>
             </div>
@@ -2081,7 +2158,8 @@ export class ChronoWeaveDrawerUI {
     const stepsDesc = (lastScout.steps || [])
       .map((s) => {
         if (s.action === 'search') {
-          return `第 ${s.step} 步｜搜：${(s.queries || []).join('、')} → 命中 ${(s.hitFloors || []).map((f) => `#${f}`).join(', ') || '无'}`;
+          const modeLabel = s.mode === 'hybrid' ? '双路混合搜' : '搜';
+          return `第 ${s.step} 步｜${modeLabel}：${(s.queries || []).join('、')} → 命中 ${(s.hitFloors || []).map((f) => `#${f}`).join(', ') || '无'}`;
         }
         if (s.action === 'read_floors') {
           return `第 ${s.step} 步｜读原楼：${(s.floors || []).map((f) => `#${f}`).join(', ')}`;
@@ -2128,6 +2206,7 @@ export class ChronoWeaveDrawerUI {
           ...base,
           ...this.settingsDraft,
           customApi: { ...base.customApi, ...(this.settingsDraft.customApi || {}) },
+          embedding: { ...base.embedding, ...(this.settingsDraft.embedding || {}) },
         }
       : base;
 
@@ -2153,6 +2232,36 @@ export class ChronoWeaveDrawerUI {
       }） --</option>`,
       ...visibleModels.map(
         (m) => `<option value="${escapeHtml(m)}" ${m === currentModel ? 'selected' : ''}>${escapeHtml(m)}</option>`,
+      ),
+    ].join('');
+
+    const embCfg = s.embedding || {};
+    const embEnabled = Boolean(embCfg.enabled);
+    const embUrl = embCfg.url ?? 'https://api.siliconflow.cn/v1';
+    const normEmbUrl = normalizeEmbeddingBaseUrl(embUrl);
+    if (normEmbUrl && this.fetchedEmbedModelsUrl !== normEmbUrl) {
+      const cachedEmb = loadCachedModelsForUrl(normEmbUrl, EMBED_MODEL_CACHE_STORAGE_KEY);
+      if (cachedEmb.length > 0) {
+        this.fetchedEmbedModels = cachedEmb;
+        this.fetchedEmbedModelsUrl = normEmbUrl;
+      }
+    }
+    const embModel = String(embCfg.model ?? 'Qwen/Qwen3-Embedding-8B').trim();
+    const embFilterKw = this.embedModelFilterText.trim().toLowerCase();
+    const visibleEmbModels = embFilterKw
+      ? this.fetchedEmbedModels.filter((m) => m.toLowerCase().includes(embFilterKw))
+      : this.fetchedEmbedModels;
+    const embPresetOptionsHtml = RECOMMENDED_EMBEDDING_MODELS.map(
+      (m) => `<option value="${escapeHtml(m)}"></option>`,
+    ).join('');
+    const embSelectOptionsHtml = [
+      `<option value="">-- 点选已拉取向量模型（${
+        embFilterKw
+          ? `匹配 ${visibleEmbModels.length} / ${this.fetchedEmbedModels.length}`
+          : `共 ${this.fetchedEmbedModels.length} 个`
+      }） --</option>`,
+      ...visibleEmbModels.map(
+        (m) => `<option value="${escapeHtml(m)}" ${m === embModel ? 'selected' : ''}>${escapeHtml(m)}</option>`,
       ),
     ].join('');
 
@@ -2247,6 +2356,73 @@ export class ChronoWeaveDrawerUI {
         </div>
       </section>
 
+      <section class="cw-list-group">
+        <div class="cw-check-row">
+          <div class="cw-check-info">
+            <span class="cw-check-title">启用原楼语义向量混合检索</span>
+            <span class="cw-check-desc">并联本地分词与千问/BGE 向量（RRF 双路融合），补齐纯同义词/意象回忆</span>
+          </div>
+          <input type="checkbox" name="embeddingEnabled" ${embEnabled ? 'checked' : ''} />
+        </div>
+
+        <div id="cw-embedding-fields" style="display:${embEnabled ? 'flex' : 'none'};flex-direction:column;gap:8px;padding:10px 12px 12px;border-top:1px solid var(--cw-border);">
+          <label class="cw-field">
+            <span class="cw-label">向量 API 接口地址（默认硅基流动，兼容任意 OpenAI /v1/embeddings）</span>
+            <input class="cw-input" name="embeddingUrl" value="${escapeHtml(embUrl)}" placeholder="https://api.siliconflow.cn/v1" />
+          </label>
+          <label class="cw-field">
+            <span class="cw-label">向量 API 密钥</span>
+            <input class="cw-input" type="password" name="embeddingKey" value="${escapeHtml(embCfg.apiKey || '')}" placeholder="sk-...（硅基流动或对应渠道密钥）" />
+          </label>
+          <div class="cw-field">
+            <span class="cw-label">向量模型名称（内置千问 8B/4B/0.6B 与 BGE 建议，也可拉取列表）</span>
+            <div class="cw-model-row">
+              <input class="cw-input" name="embeddingModel" list="cw-embed-presets" value="${escapeHtml(embModel)}" placeholder="Qwen/Qwen3-Embedding-8B" />
+              <datalist id="cw-embed-presets">${embPresetOptionsHtml}</datalist>
+              <button type="button" class="cw-btn" data-action="fetch-embed-models" ${this.isFetchingEmbedModels ? 'disabled' : ''}>
+                ${this.isFetchingEmbedModels ? '拉取中…' : '拉取模型'}
+              </button>
+            </div>
+          </div>
+          ${
+            this.fetchedEmbedModels.length > 0
+              ? `<div class="cw-model-picker">
+                  ${
+                    this.fetchedEmbedModels.length > 8
+                      ? `<input class="cw-input" data-role="embed-model-filter" value="${escapeHtml(this.embedModelFilterText)}" placeholder="筛选向量模型（如 Qwen3-Embedding）…" />`
+                      : ''
+                  }
+                  <select class="cw-select" data-role="embed-model-select" aria-label="选择已拉取的向量模型">
+                    ${embSelectOptionsHtml}
+                  </select>
+                </div>`
+              : ''
+          }
+          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;padding-top:2px;">
+            <span class="cw-mono-stamp">
+              本聊天已缓存 ${vm.vectorDocs}/${vm.indexedDocs} 楼${vm.vectorDim ? ` · ${vm.vectorDim} 维` : ''}
+            </span>
+            <div style="display:flex;gap:6px;">
+              ${
+                vm.vectorDocs > 0
+                  ? `<button type="button" class="cw-btn cw-btn-ghost" data-action="rebuild-vectors" ${vm.isSyncingVectors ? 'disabled' : ''}>重算</button>`
+                  : ''
+              }
+              <button type="button" class="cw-btn cw-btn-primary" data-action="sync-vectors" ${vm.isSyncingVectors ? 'disabled' : ''}>
+                ${vm.isSyncingVectors ? escapeHtml(vm.vectorSyncProgress || '同步中…') : '测试并同步向量'}
+              </button>
+            </div>
+          </div>
+          ${
+            this.embedStatus
+              ? `<div class="cw-model-hint ${this.embedStatus.kind === 'ok' ? 'is-ok' : 'is-err'}">${escapeHtml(this.embedStatus.text)}</div>`
+              : vm.vectorError
+                ? `<div class="cw-model-hint is-err">${escapeHtml(vm.vectorError)}</div>`
+                : ''
+          }
+        </div>
+      </section>
+
       <details class="cw-details" ${this.advancedSettingsOpen ? 'open' : ''} data-role="advanced-details">
         <summary>
           <span>高级水位与原生工具参数</span>
@@ -2273,6 +2449,10 @@ export class ChronoWeaveDrawerUI {
               <input class="cw-input" type="number" min="0" max="30" name="stateDepth" value="${s.stateDepth}" />
             </label>
           </div>
+          <label class="cw-field">
+            <span class="cw-label">向量语义最低余弦相似度门槛（0.15–0.85，默认 0.25）</span>
+            <input class="cw-input" type="number" min="0.10" max="0.95" step="0.01" name="embeddingMinSim" value="${embCfg.minSimilarity ?? 0.25}" />
+          </label>
           ${
             typeof getHostContext()?.registerFunctionTool === 'function'
               ? `<label style="display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:12.5px;padding-top:4px;">
@@ -2356,12 +2536,20 @@ export class ChronoWeaveDrawerUI {
             </div>`
           : '';
 
+      const veracity = normalizeBeliefVeracity(b.veracity);
+      const veracityFullMap = { rumor: '传闻未证实', lie: '受谎言误导', dream: '梦境 / 幻觉余波' };
+      const veracityBadge =
+        veracity !== 'fact' && veracityFullMap[veracity]
+          ? `<span class="cw-tag cw-tag-pin">${veracityFullMap[veracity]}</span>`
+          : '';
+
       sheet.innerHTML = `
         <div class="cw-sheet-head">
           <div class="cw-sheet-titles">
             <div class="cw-sheet-badges">
               <span class="cw-tag ${catClass}">${catLabel}</span>
               ${subBadge}
+              ${veracityBadge}
               ${isPersp ? `<span class="cw-tag cw-tag-persp">仅「${escapeHtml(b.holder.slice(4))}」视角</span>` : ''}
               ${b.pinned ? '<span class="cw-tag cw-tag-pin">已钉住</span>' : ''}
               ${st.isHistory ? '<span class="cw-tag">历史记录</span>' : ''}
@@ -2495,6 +2683,7 @@ export class ChronoWeaveDrawerUI {
             },
       };
       const labels = copyByCat[cat] || copyByCat.fact;
+      const curVeracity = normalizeBeliefVeracity(eb.veracity);
 
       sheet.innerHTML = `
         <div class="cw-sheet-head">
@@ -2502,14 +2691,29 @@ export class ChronoWeaveDrawerUI {
           <button type="button" class="cw-btn cw-btn-ghost" data-action="close-sheet" aria-label="关闭表单">✕</button>
         </div>
         <form class="cw-sheet-body cw-form" data-form="belief">
-          <label class="cw-field">
-            <span class="cw-label">归属分类</span>
-            <select class="cw-select" name="category" data-role="belief-category">
-              <option value="fact" ${cat === 'fact' ? 'selected' : ''}>状态与认知</option>
-              <option value="item" ${cat === 'item' ? 'selected' : ''}>行囊物品</option>
-              <option value="location" ${cat === 'location' ? 'selected' : ''}>位置与地图</option>
-            </select>
-          </label>
+          <div class="${cat === 'fact' ? 'cw-form-row' : ''}">
+            <label class="cw-field">
+              <span class="cw-label">归属分类</span>
+              <select class="cw-select" name="category" data-role="belief-category">
+                <option value="fact" ${cat === 'fact' ? 'selected' : ''}>状态与认知</option>
+                <option value="item" ${cat === 'item' ? 'selected' : ''}>行囊物品</option>
+                <option value="location" ${cat === 'location' ? 'selected' : ''}>位置与地图</option>
+              </select>
+            </label>
+            ${
+              cat === 'fact'
+                ? `<label class="cw-field">
+                    <span class="cw-label">真实性属性（防梦境/传言作真）</span>
+                    <select class="cw-select" name="veracity">
+                      <option value="fact" ${curVeracity === 'fact' ? 'selected' : ''}>确凿事实</option>
+                      <option value="rumor" ${curVeracity === 'rumor' ? 'selected' : ''}>未证实传闻</option>
+                      <option value="lie" ${curVeracity === 'lie' ? 'selected' : ''}>受谎言误导</option>
+                      <option value="dream" ${curVeracity === 'dream' ? 'selected' : ''}>梦境 / 幻觉余波</option>
+                    </select>
+                  </label>`
+                : ''
+            }
+          </div>
           <div class="cw-form-row">
             <label class="cw-field">
               <span class="cw-label">${escapeHtml(labels.subjectLabel)}</span>
@@ -2547,30 +2751,47 @@ export class ChronoWeaveDrawerUI {
     }
 
     if (st.mode === 'inspect-thread') {
-      const t = vm.projection.openThreads.find((x) => x.id === st.id);
+      const t =
+        vm.projection.openThreads.find((x) => x.id === st.id) ||
+        (vm.projection.resolvedThreads || []).find((x) => x.id === st.id);
       if (!t) {
         this.sheetState = null;
         return null;
       }
+      const isResolved = Boolean(t.resolvedAt);
       const kindMap = { promise: '约定 / 承诺', mystery: '悬念 / 谜团', threat: '隐患 / 危机', goal: '阶段目标' };
       const f = t.createdAt?.floor;
+      const rf = t.resolvedAt?.floor;
       sheet.innerHTML = `
         <div class="cw-sheet-head">
           <div class="cw-sheet-titles">
-            <div class="cw-sheet-badges"><span class="cw-tag">${escapeHtml(kindMap[t.kind] || '伏笔')}</span></div>
+            <div class="cw-sheet-badges">
+              <span class="cw-tag">${escapeHtml(kindMap[t.kind] || '伏笔')}</span>
+              ${isResolved ? '<span class="cw-tag cw-tag-loc">已办结 · 防重提生效</span>' : ''}
+            </div>
             <h3 class="cw-sheet-title">${escapeHtml(t.title)}</h3>
           </div>
           <button type="button" class="cw-btn cw-btn-ghost" data-action="close-sheet">✕</button>
         </div>
         <div class="cw-sheet-body">
           <p class="cw-sheet-prose">${escapeHtml(t.detail || '暂无额外备注说明。')}</p>
+          ${
+            isResolved && t.resolvedAt?.outcome
+              ? `<p class="cw-sheet-prose" style="color:var(--cw-ok);border-top:1px solid var(--cw-border);padding-top:8px;">办结结果：${escapeHtml(t.resolvedAt.outcome)}</p>`
+              : ''
+          }
           <div class="cw-sheet-meta">
-            ${typeof f === 'number' && f >= 0 ? `<button type="button" class="cw-floor-link" data-jump-floor="${f}">跳转第 #${f} 楼原文 ↗</button>` : '<span>手动添加</span>'}
+            ${typeof f === 'number' && f >= 0 ? `<button type="button" class="cw-floor-link" data-jump-floor="${f}">立约第 #${f} 楼 ↗</button>` : '<span>手动添加</span>'}
+            ${isResolved && typeof rf === 'number' && rf >= 0 ? `<button type="button" class="cw-floor-link" data-jump-floor="${rf}">办结第 #${rf} 楼 ↗</button>` : ''}
             ${t.createdAt?.storyTime ? `<span>${escapeHtml(t.createdAt.storyTime)}</span>` : ''}
           </div>
         </div>
         <div class="cw-sheet-foot" style="justify-content:flex-end;">
-          <button type="button" class="cw-btn cw-btn-primary" data-resolve-thread="${escapeHtml(t.id)}">标记已办结</button>
+          ${
+            isResolved
+              ? `<button type="button" class="cw-btn" data-reopen-thread="${escapeHtml(t.id)}">重新开启为未决</button>`
+              : `<button type="button" class="cw-btn cw-btn-primary" data-resolve-thread="${escapeHtml(t.id)}">标记已办结</button>`
+          }
         </div>
       `;
       return mask;
@@ -2645,12 +2866,18 @@ export class ChronoWeaveDrawerUI {
     }
 
     if (st.mode === 'inspect-hit') {
+      const modeLabel =
+        st.matchSource === 'hybrid'
+          ? `双路混合命中 · 语义 ${st.similarity} · 综合 ${st.score}`
+          : st.matchSource === 'vector'
+            ? `向量语义命中 · 相似度 ${st.similarity}`
+            : `分词匹配度 ${st.score}`;
       sheet.innerHTML = `
         <div class="cw-sheet-head">
           <div class="cw-sheet-titles">
             <div class="cw-sheet-badges">
               <span class="cw-tag">原楼检索片段</span>
-              <span class="cw-mono-stamp">匹配度 ${st.score}</span>
+              <span class="cw-mono-stamp">${escapeHtml(modeLabel)}</span>
             </div>
             <h3 class="cw-sheet-title">${escapeHtml(st.speaker)} · 第 #${st.floor} 楼</h3>
           </div>
@@ -2789,6 +3016,8 @@ export class ChronoWeaveDrawerUI {
             floor: h.floor,
             speaker: h.speaker,
             score: h.score,
+            matchSource: h.matchSource || 'bm25',
+            similarity: h.similarity ?? null,
             snippet: h.snippet,
           };
           this.render();
@@ -2824,6 +3053,11 @@ export class ChronoWeaveDrawerUI {
       if (target.dataset.resolveThread) {
         this.sheetState = null;
         this.engine.resolveThreadManually(target.dataset.resolveThread);
+        return;
+      }
+      if (target.dataset.reopenThread) {
+        this.sheetState = null;
+        this.engine.reopenThreadManually(target.dataset.reopenThread);
         return;
       }
 
@@ -2894,12 +3128,21 @@ export class ChronoWeaveDrawerUI {
       } else if (action === 'toggle-footprints') {
         this.showFootprints = !this.showFootprints;
         this.render();
+      } else if (action === 'toggle-resolved-threads') {
+        this.showResolvedThreads = !this.showResolvedThreads;
+        this.render();
       } else if (action === 'rebuild-index') {
         await this.engine.cleanAllCacheData();
-        this.actionFeedback = '本地全文索引已根据当前聊天原楼完整重建。';
+        this.actionFeedback = '本地全文索引已根据当前聊天原楼完整重建（已缓存的语义向量不受影响）。';
         this.render();
       } else if (action === 'fetch-models') {
         await this._handleFetchModelsClick();
+      } else if (action === 'fetch-embed-models') {
+        await this._handleFetchEmbedModelsClick();
+      } else if (action === 'sync-vectors') {
+        await this._handleSyncVectorsClick(false);
+      } else if (action === 'rebuild-vectors') {
+        await this._handleSyncVectorsClick(true);
       }
     });
 
@@ -2918,6 +3161,9 @@ export class ChronoWeaveDrawerUI {
       if (el && el.dataset?.role === 'model-filter') {
         this.modelFilterText = el.value;
         this._refreshModelSelectOptionsOnly();
+      } else if (el && el.dataset?.role === 'embed-model-filter') {
+        this.embedModelFilterText = el.value;
+        this._refreshEmbedModelSelectOptionsOnly();
       }
     });
 
@@ -2927,6 +3173,11 @@ export class ChronoWeaveDrawerUI {
         const customBox = this.drawerEl.querySelector('#cw-custom-api-fields');
         if (customBox) {
           customBox.style.display = el.value === 'custom_openai' ? 'flex' : 'none';
+        }
+      } else if (el && el.name === 'embeddingEnabled') {
+        const embBox = this.drawerEl.querySelector('#cw-embedding-fields');
+        if (embBox) {
+          embBox.style.display = el.checked ? 'flex' : 'none';
         }
       } else if (el && el.dataset?.role === 'belief-category') {
         const form = el.closest('form[data-form="belief"]');
@@ -2938,6 +3189,7 @@ export class ChronoWeaveDrawerUI {
             draft: {
               ...this.sheetState.draft,
               category: String(el.value || 'fact'),
+              veracity: String(fd.get('veracity') || this.sheetState.draft?.veracity || 'fact'),
               subject: String(fd.get('subject') || ''),
               topic: String(fd.get('topic') || ''),
               claim: String(fd.get('claim') || ''),
@@ -2964,6 +3216,19 @@ export class ChronoWeaveDrawerUI {
             hintEl.textContent = this.modelFetchStatus.text;
           }
         }
+      } else if (el && el.dataset?.role === 'embed-model-select') {
+        const chosen = String(el.value || '').trim();
+        if (chosen) {
+          const embInput = this.drawerEl.querySelector('input[name="embeddingModel"]');
+          if (embInput) embInput.value = chosen;
+          const patch = this._captureSettingsFormDraft();
+          if (patch) {
+            this.onUpdateSettings(patch);
+            this.settingsDraft = null;
+          }
+          this.embedStatus = { kind: 'ok', text: `已选定并保存向量模型：${chosen}` };
+          this.render();
+        }
       }
     });
 
@@ -2977,6 +3242,7 @@ export class ChronoWeaveDrawerUI {
         const holderNpc = String(fd.get('holderNpc') || '').trim();
         const draftId = this.sheetState?.mode === 'edit-belief' ? this.sheetState.draft?.id || null : null;
         const chosenCategory = String(fd.get('category') || 'fact');
+        const chosenVeracity = chosenCategory === 'fact' ? String(fd.get('veracity') || 'fact') : 'fact';
         const rawSubject = String(fd.get('subject') || '').trim();
         let rawTopic = String(fd.get('topic') || '').trim();
         if (chosenCategory === 'location' && !rawTopic) {
@@ -2985,6 +3251,7 @@ export class ChronoWeaveDrawerUI {
         this.engine.upsertManualBelief({
           id: draftId,
           category: chosenCategory,
+          veracity: chosenVeracity,
           subject: rawSubject,
           topic: rawTopic,
           claim: String(fd.get('claim') || ''),
@@ -3006,13 +3273,27 @@ export class ChronoWeaveDrawerUI {
         this.render();
       } else if (kind === 'search') {
         this.manualQuery = String(fd.get('query') || '').trim();
-        this.manualHits = this.manualQuery ? this.engine.searchArchiveManually(this.manualQuery) : [];
+        if (!this.manualQuery) {
+          this.manualHits = [];
+          this.render();
+          return;
+        }
+        this.isManualSearching = true;
         this.render();
+        try {
+          this.manualHits = await this.engine.searchArchiveHybridManually(this.manualQuery);
+        } finally {
+          this.isManualSearching = false;
+          this.render();
+        }
       } else if (kind === 'settings') {
         const patch = readSettingsPatchFromForm(fd);
         this.settingsDraft = null;
         this.modelFetchStatus = null;
         this.onUpdateSettings(patch);
+        if (patch.embedding?.enabled) {
+          this.engine.scheduleIdleVectorSync(300);
+        }
         this.actionFeedback = '设置已保存生效。';
         this.render();
       }
@@ -3088,6 +3369,92 @@ export class ChronoWeaveDrawerUI {
       };
     } finally {
       this.isFetchingModels = false;
+      this.render();
+    }
+  }
+
+  _refreshEmbedModelSelectOptionsOnly() {
+    if (!this.drawerEl) return;
+    const selectEl = this.drawerEl.querySelector('select[data-role="embed-model-select"]');
+    const modelInput = this.drawerEl.querySelector('input[name="embeddingModel"]');
+    if (!selectEl) return;
+
+    const currentModel = String(modelInput?.value || '').trim();
+    const kw = this.embedModelFilterText.trim().toLowerCase();
+    const visible = kw
+      ? this.fetchedEmbedModels.filter((m) => m.toLowerCase().includes(kw))
+      : this.fetchedEmbedModels;
+
+    selectEl.innerHTML = [
+      `<option value="">-- 点选已拉取向量模型（${
+        kw
+          ? `匹配 ${visible.length} / ${this.fetchedEmbedModels.length}`
+          : `共 ${this.fetchedEmbedModels.length} 个`
+      }） --</option>`,
+      ...visible.map(
+        (m) => `<option value="${escapeHtml(m)}" ${m === currentModel ? 'selected' : ''}>${escapeHtml(m)}</option>`,
+      ),
+    ].join('');
+  }
+
+  async _handleFetchEmbedModelsClick() {
+    if (this.isFetchingEmbedModels) return;
+    const draft = this._captureSettingsFormDraft();
+    const rawUrl = String(draft?.embedding?.url || '').trim();
+    const rawKey = String(draft?.embedding?.apiKey || '').trim();
+
+    this.isFetchingEmbedModels = true;
+    this.embedStatus = null;
+    this.render();
+
+    try {
+      const { models, resolvedUrl } = await fetchEmbeddingModels({ url: rawUrl, apiKey: rawKey });
+      this.fetchedEmbedModels = models;
+      this.fetchedEmbedModelsUrl = normalizeEmbeddingBaseUrl(resolvedUrl || rawUrl);
+      this.embedModelFilterText = '';
+      if (this.settingsDraft?.embedding && resolvedUrl) {
+        this.settingsDraft.embedding.url = resolvedUrl;
+      }
+      saveCachedModelsForUrl(resolvedUrl || rawUrl, models, EMBED_MODEL_CACHE_STORAGE_KEY);
+      this.embedStatus = {
+        kind: 'ok',
+        text: `已拉取 ${models.length} 个向量模型，可从下拉框直接选择。`,
+      };
+    } catch (err) {
+      this.embedStatus = {
+        kind: 'err',
+        text: err?.message || String(err),
+      };
+    } finally {
+      this.isFetchingEmbedModels = false;
+      this.render();
+    }
+  }
+
+  async _handleSyncVectorsClick(forceRebuild = false) {
+    if (this.engine.isSyncingVectors) return;
+    const patch = this._captureSettingsFormDraft();
+    if (patch) {
+      patch.embedding.enabled = true;
+      this.onUpdateSettings(patch);
+      this.settingsDraft = null;
+    }
+
+    this.embedStatus = null;
+    this.render();
+
+    try {
+      const res = await this.engine.syncVectorArchive({ forceRebuild });
+      this.embedStatus = {
+        kind: 'ok',
+        text: `向量接口连通正常（${res.dim || '未知'} 维）：本次新增向量化 ${res.embedded} 楼，当前聊天共就绪 ${res.totalCached}/${res.totalDocs} 楼。`,
+      };
+    } catch (err) {
+      this.embedStatus = {
+        kind: 'err',
+        text: err?.message || String(err),
+      };
+    } finally {
       this.render();
     }
   }
@@ -3561,15 +3928,22 @@ function readSettingsPatchFromForm(fd) {
       apiKey: String(fd.get('customKey') || ''),
       model: String(fd.get('customModel') || ''),
     },
+    embedding: {
+      enabled: fd.get('embeddingEnabled') === 'on',
+      url: String(fd.get('embeddingUrl') || 'https://api.siliconflow.cn/v1'),
+      apiKey: String(fd.get('embeddingKey') || ''),
+      model: String(fd.get('embeddingModel') || 'Qwen/Qwen3-Embedding-8B'),
+      minSimilarity: Number(fd.get('embeddingMinSim') ?? 0.25),
+    },
   };
 }
 
-function loadCachedModelsForUrl(url) {
+function loadCachedModelsForUrl(url, storageKey = MODEL_CACHE_STORAGE_KEY) {
   try {
     if (typeof localStorage === 'undefined') return [];
-    const key = normalizeOpenAiBaseUrl(url);
+    const key = normalizeEmbeddingBaseUrl(url);
     if (!key) return [];
-    const raw = localStorage.getItem(MODEL_CACHE_STORAGE_KEY);
+    const raw = localStorage.getItem(storageKey);
     if (!raw) return [];
     const map = JSON.parse(raw);
     const list = map?.[key];
@@ -3579,15 +3953,15 @@ function loadCachedModelsForUrl(url) {
   }
 }
 
-function saveCachedModelsForUrl(url, models) {
+function saveCachedModelsForUrl(url, models, storageKey = MODEL_CACHE_STORAGE_KEY) {
   try {
     if (typeof localStorage === 'undefined' || !Array.isArray(models)) return;
-    const key = normalizeOpenAiBaseUrl(url);
+    const key = normalizeEmbeddingBaseUrl(url);
     if (!key) return;
-    const raw = localStorage.getItem(MODEL_CACHE_STORAGE_KEY);
+    const raw = localStorage.getItem(storageKey);
     const map = raw ? JSON.parse(raw) : {};
     map[key] = models.slice(0, 500);
-    localStorage.setItem(MODEL_CACHE_STORAGE_KEY, JSON.stringify(map));
+    localStorage.setItem(storageKey, JSON.stringify(map));
   } catch {
     // 忽略隐私模式或配额限制
   }

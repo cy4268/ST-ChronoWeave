@@ -362,7 +362,9 @@ export class RawArchiveIndex {
  * 围绕首个高价值命中词截取上下文证据窗口，保持首尾语句可读。
  */
 export function extractEvidenceSnippet(text, terms, maxChars = 260) {
-  const clean = String(text || '').replace(/\s+/g, ' ').trim();
+  const withoutTimeHeader = String(text || '').replace(/^\s*<time>[\s\S]*?<\/time>\s*/iu, '');
+  const sourceText = withoutTimeHeader.trim() ? withoutTimeHeader : String(text || '');
+  const clean = sourceText.replace(/\s+/g, ' ').trim();
   if (clean.length <= maxChars) return clean;
 
   const lower = clean.toLowerCase();
@@ -389,4 +391,106 @@ export function extractEvidenceSnippet(text, terms, maxChars = 260) {
   const prefix = start > 0 ? '…' : '';
   const suffix = end < clean.length ? '…' : '';
   return `${prefix}${clean.slice(start, end)}${suffix}`;
+}
+
+/**
+ * 双路倒数秩融合（Reciprocal Rank Fusion, RRF）：
+ * 将精确关键词分词（BM25）与深层语义余弦向量（Dense Embedding）融合排序，
+ * 既保住冷门编号/人名/原话的字面 100% 精准度，又补齐零字面重合的纯同义词/意象回忆。
+ *
+ * @param {Array<any>} bm25Hits
+ * @param {Array<{ floor: number, swipeId: number, similarity: number, doc: any }>} vectorHits
+ * @param {{ limit?: number, snippetChars?: number, queryTerms?: string[], rrfK?: number }} [options]
+ */
+export function fuseHybridHitsRrf(bm25Hits = [], vectorHits = [], options = {}) {
+  const limit = Math.max(1, Math.min(30, Number(options.limit) || 6));
+  const snippetChars = Math.max(80, Math.min(1000, Number(options.snippetChars) || 260));
+  const rrfK = Math.max(10, Number(options.rrfK) || 60);
+  const queryTerms = Array.isArray(options.queryTerms) ? options.queryTerms : [];
+
+  if (vectorHits.length === 0) {
+    return bm25Hits.slice(0, limit).map((h) => ({
+      ...h,
+      matchSource: h.matchSource || 'bm25',
+      bm25Score: h.bm25Score ?? h.score,
+      similarity: h.similarity ?? null,
+    }));
+  }
+
+  /** @type {Map<string, any>} */
+  const merged = new Map();
+
+  bm25Hits.forEach((h, idx) => {
+    const key = `${h.floor}:${h.swipeId ?? 0}`;
+    merged.set(key, {
+      floor: h.floor,
+      swipeId: h.swipeId ?? 0,
+      speaker: h.speaker,
+      isUser: h.isUser,
+      storyTime: h.storyTime,
+      matchedTerms: h.matchedTerms || [],
+      snippet: h.snippet,
+      bm25Rank: idx + 1,
+      bm25Score: h.score,
+      vecRank: null,
+      similarity: null,
+    });
+  });
+
+  vectorHits.forEach((vh, idx) => {
+    const key = `${vh.floor}:${vh.swipeId ?? 0}`;
+    const existing = merged.get(key);
+    if (existing) {
+      existing.vecRank = idx + 1;
+      existing.similarity = vh.similarity;
+    } else {
+      const doc = vh.doc;
+      merged.set(key, {
+        floor: vh.floor,
+        swipeId: vh.swipeId ?? 0,
+        speaker: doc?.speaker || '',
+        isUser: Boolean(doc?.isUser),
+        storyTime: doc?.storyTime || '',
+        matchedTerms: [],
+        snippet: extractEvidenceSnippet(doc?.rawText || '', queryTerms, snippetChars),
+        bm25Rank: null,
+        bm25Score: 0,
+        vecRank: idx + 1,
+        similarity: vh.similarity,
+      });
+    }
+  });
+
+  const fused = [];
+  for (const item of merged.values()) {
+    const bm25Rrf = item.bm25Rank ? 1 / (rrfK + item.bm25Rank) : 0;
+    const vecRrf = item.vecRank ? 1.05 / (rrfK + item.vecRank) : 0;
+    const rrfTotal = bm25Rrf + vecRrf;
+    const matchSource =
+      item.bm25Rank && item.vecRank ? 'hybrid' : item.vecRank ? 'vector' : 'bm25';
+
+    fused.push({
+      floor: item.floor,
+      swipeId: item.swipeId,
+      speaker: item.speaker,
+      isUser: item.isUser,
+      storyTime: item.storyTime,
+      // 放大为直观可读的综合相关性分值（单路榜首 ≈ 3.3~3.4，双路共中榜首 ≈ 6.7+）
+      score: Number((rrfTotal * 200).toFixed(4)),
+      bm25Score: item.bm25Score,
+      similarity: item.similarity,
+      matchSource,
+      matchedTerms: item.matchedTerms,
+      snippet: item.snippet,
+    });
+  }
+
+  fused.sort(
+    (a, b) =>
+      b.score - a.score ||
+      (b.similarity ?? -1) - (a.similarity ?? -1) ||
+      b.bm25Score - a.bm25Score ||
+      b.floor - a.floor,
+  );
+  return fused.slice(0, limit);
 }

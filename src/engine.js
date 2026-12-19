@@ -10,13 +10,27 @@
  * - UI 观察者订阅通知
  */
 
-import { RawArchiveIndex } from './bm25.js';
-import { clearAllCachedIndexes, loadCachedIndexSnapshot, saveCachedIndexSnapshot } from './idb-cache.js';
+import { fuseHybridHitsRrf, RawArchiveIndex } from './bm25.js';
+import {
+  buildVectorCacheScopeKey,
+  isEmbeddingConfigured,
+  RawVectorIndex,
+  requestEmbeddings,
+} from './embedding.js';
+import {
+  clearAllCachedIndexes,
+  clearCachedVectorScope,
+  loadCachedIndexSnapshot,
+  loadCachedVectorSnapshot,
+  saveCachedIndexSnapshot,
+  saveCachedVectorSnapshot,
+} from './idb-cache.js';
 import {
   applyMemoryEvolution,
   editBeliefManually,
   ensureChatMemoryState,
   projectActiveTimeline,
+  reopenThreadManually,
 } from './store.js';
 import { SidecarScout } from './scout.js';
 import { computeEpochWindow, runMemoryConsolidation } from './consolidator.js';
@@ -43,14 +57,18 @@ const NATIVE_TOOL_NAMES = Object.freeze({
 export class ChronoWeaveEngine {
   constructor() {
     this.archive = new RawArchiveIndex();
+    this.vectorIndex = new RawVectorIndex();
     this.scout = new SidecarScout();
     this.activeScopeId = null;
     this.isConsolidating = false;
     this.consolidationProgress = '';
+    this.isSyncingVectors = false;
+    this.vectorSyncProgress = '';
     this.isProbing = false;
     this.lastScoutBriefing = '';
     this._subscribers = new Set();
     this._idleTimer = null;
+    this._vectorIdleTimer = null;
     this._consolidationAbort = null;
     this._toolsRegistered = false;
   }
@@ -88,6 +106,7 @@ export class ChronoWeaveEngine {
 
     if (!ctx || !Array.isArray(ctx.chat)) {
       this.archive = new RawArchiveIndex();
+      this.vectorIndex.clearMemory();
       this.notify();
       return;
     }
@@ -104,6 +123,11 @@ export class ChronoWeaveEngine {
     if (scopeId && (syncStats.updated > 0 || syncStats.pruned > 0 || this.archive.dirty)) {
       await saveCachedIndexSnapshot(scopeId, this.archive.serialize());
       this.archive.dirty = false;
+    }
+
+    await this._hydrateVectorCacheForScope(scopeId, settings);
+    if (isEmbeddingConfigured(settings.embedding)) {
+      this.scheduleIdleVectorSync(1000);
     }
 
     this.refreshContextProjection({ scoutBriefing: '' });
@@ -128,6 +152,9 @@ export class ChronoWeaveEngine {
     }
 
     this.refreshContextProjection({ scoutBriefing: '' });
+    if (isEmbeddingConfigured(settings.embedding)) {
+      this.scheduleIdleVectorSync(900);
+    }
     this.notify();
   }
 
@@ -145,6 +172,9 @@ export class ChronoWeaveEngine {
     if (scopeId && this.archive.dirty) {
       await saveCachedIndexSnapshot(scopeId, this.archive.serialize());
       this.archive.dirty = false;
+    }
+    if (isEmbeddingConfigured(settings.embedding)) {
+      this.scheduleIdleVectorSync(1200);
     }
 
     const { state } = ensureChatMemoryState(ctx.chatMetadata);
@@ -326,11 +356,14 @@ export class ChronoWeaveEngine {
       this.isProbing = true;
       this.notify();
       try {
+        await this._hydrateVectorCacheForScope(getCurrentChatScopeId(ctx), settings);
         const probeReport = await this.scout.probe({
           scopeId: getCurrentChatScopeId(ctx) || 'default',
           chat: fullChat,
           userInput: latestUserMsg,
           archive: this.archive,
+          vectorIndex: this.vectorIndex,
+          embeddingSettings: settings.embedding,
           projection,
           hotStartFloor: windowPlan.hotStartFloor,
           primaryCharName: ctx.name2 || '',
@@ -338,6 +371,10 @@ export class ChronoWeaveEngine {
           maxPromptEpochs: settings.maxPromptEpochs,
           stripTags: settings.stripTags,
         });
+        if (this.vectorIndex.dirty && this.vectorIndex.scopeKey) {
+          await saveCachedVectorSnapshot(this.vectorIndex.scopeKey, this.vectorIndex.serialize());
+          this.vectorIndex.dirty = false;
+        }
         scoutBriefing = probeReport.briefing || '';
         this.lastScoutBriefing = scoutBriefing;
         state.diagnostics.lastScout = {
@@ -432,7 +469,7 @@ export class ChronoWeaveEngine {
           required: ['query'],
         },
         action: async ({ query }) => {
-          const hits = this.archive.search(String(query || ''), { chat: ctx.chat, limit: 5 });
+          const hits = await this.searchArchiveHybridManually(String(query || ''), { limit: 5 });
           return JSON.stringify(hits, null, 2);
         },
       });
@@ -462,13 +499,22 @@ export class ChronoWeaveEngine {
 
   /* ==================== 玩家手动编辑接口（供抽屉 UI 调用） ==================== */
 
-  upsertManualBelief({ id = null, category = 'fact', subject, topic, claim, holder = 'objective', pinned = true }) {
+  upsertManualBelief({
+    id = null,
+    category = 'fact',
+    veracity = 'fact',
+    subject,
+    topic,
+    claim,
+    holder = 'objective',
+    pinned = true,
+  }) {
     const ctx = getHostContext();
     if (!ctx) return null;
     const { state } = ensureChatMemoryState(ctx.chatMetadata);
 
     if (id) {
-      const edited = editBeliefManually(state, id, { category, subject, topic, claim, holder, pinned });
+      const edited = editBeliefManually(state, id, { category, veracity, subject, topic, claim, holder, pinned });
       this._persistMetadata(ctx);
       this.refreshContextProjection();
       this.notify();
@@ -479,7 +525,7 @@ export class ChronoWeaveEngine {
       state,
       {
         allowOverridePinned: true,
-        beliefs: [{ category, subject, topic, claim, holder, pinned, floor: -1, swipeId: 0 }],
+        beliefs: [{ category, veracity, subject, topic, claim, holder, pinned, floor: -1, swipeId: 0 }],
       },
       { floor: -1, swipeId: 0, storyTime: '手动设定' },
       ctx.chat,
@@ -543,6 +589,16 @@ export class ChronoWeaveEngine {
     this.notify();
   }
 
+  reopenThreadManually(threadId) {
+    const ctx = getHostContext();
+    if (!ctx) return;
+    const { state } = ensureChatMemoryState(ctx.chatMetadata);
+    reopenThreadManually(state, threadId);
+    this._persistMetadata(ctx);
+    this.refreshContextProjection();
+    this.notify();
+  }
+
   searchArchiveManually(query) {
     const ctx = getHostContext();
     return this.archive.search(String(query || ''), {
@@ -550,6 +606,159 @@ export class ChronoWeaveEngine {
       limit: 10,
       snippetChars: 300,
     });
+  }
+
+  /**
+   * 手动或原生工具执行的双路混合检索（未开启向量或请求失败时自动回退纯 BM25）。
+   */
+  async searchArchiveHybridManually(query, { limit = 10, snippetChars = 300 } = {}) {
+    const cleanQ = String(query || '').trim();
+    if (!cleanQ) return [];
+    const ctx = getHostContext();
+    const settings = getSettings(ctx);
+    const chat = Array.isArray(ctx?.chat) ? ctx.chat : null;
+
+    if (chat) {
+      this.archive.syncFromChat(chat, { stripTags: settings.stripTags });
+    }
+    const bm25Hits = this.archive.search(cleanQ, { chat, limit: Math.max(10, limit), snippetChars });
+
+    if (!isEmbeddingConfigured(settings.embedding)) {
+      return bm25Hits.slice(0, limit);
+    }
+
+    try {
+      await this.syncVectorArchive({ maxFloorExclusive: Infinity });
+      const [qVec] = await requestEmbeddings([cleanQ], {
+        url: settings.embedding.url,
+        apiKey: settings.embedding.apiKey,
+        model: settings.embedding.model,
+        isQuery: true,
+        timeoutSec: settings.embedding.timeoutSec ?? 45,
+      });
+      if (!qVec) return bm25Hits.slice(0, limit);
+      const vecHits = this.vectorIndex.searchByVector(qVec, {
+        archive: this.archive,
+        chat,
+        minSimilarity: settings.embedding.minSimilarity ?? 0.25,
+        limit: Math.max(10, limit),
+      });
+      return fuseHybridHitsRrf(bm25Hits, vecHits, {
+        limit,
+        snippetChars,
+        queryTerms: [cleanQ],
+      });
+    } catch (err) {
+      console.warn('[ChronoWeave] manual hybrid search degraded to BM25:', err);
+      return bm25Hits.slice(0, limit);
+    }
+  }
+
+  /**
+   * 空闲期静默增量同步当前聊天的原楼语义向量。
+   */
+  scheduleIdleVectorSync(delayMs = 1000) {
+    if (this._vectorIdleTimer) clearTimeout(this._vectorIdleTimer);
+    this._vectorIdleTimer = setTimeout(() => {
+      this._vectorIdleTimer = null;
+      const runTask = () => {
+        this.syncVectorArchive().catch((err) => {
+          console.warn('[ChronoWeave] idle vector sync skipped:', err?.message || err);
+        });
+      };
+      if (typeof globalThis.requestIdleCallback === 'function') {
+        globalThis.requestIdleCallback(() => runTask(), { timeout: 2500 });
+      } else {
+        runTask();
+      }
+    }, delayMs);
+  }
+
+  async _hydrateVectorCacheForScope(scopeId, settings) {
+    if (!scopeId || !isEmbeddingConfigured(settings?.embedding)) {
+      return;
+    }
+    const expectedKey = buildVectorCacheScopeKey(scopeId, settings.embedding);
+    if (this.vectorIndex.scopeKey === expectedKey) {
+      return;
+    }
+    const cached = await loadCachedVectorSnapshot(expectedKey);
+    this.vectorIndex.hydrate(cached, expectedKey);
+  }
+
+  /**
+   * 增量同步当前聊天的原楼语义向量并写入 IndexedDB（支持设置页一键测试与强制重算）。
+   */
+  async syncVectorArchive({ maxFloorExclusive = Infinity, forceRebuild = false, embeddingOverride = null } = {}) {
+    const ctx = getHostContext();
+    const settings = getSettings(ctx);
+    const embCfg = embeddingOverride || settings.embedding;
+    if (!isEmbeddingConfigured(embCfg)) {
+      throw new Error('请先开启原楼语义向量混合检索，并填好接口地址与向量模型');
+    }
+
+    const chat = Array.isArray(ctx?.chat) ? ctx.chat : null;
+    const scopeId = getCurrentChatScopeId(ctx) || 'default';
+    if (chat) {
+      this.archive.syncFromChat(chat, { stripTags: settings.stripTags });
+    }
+
+    const expectedKey = buildVectorCacheScopeKey(scopeId, embCfg);
+    if (forceRebuild) {
+      await clearCachedVectorScope(expectedKey);
+      this.vectorIndex.clearMemory();
+      this.vectorIndex.scopeKey = expectedKey;
+    } else if (this.vectorIndex.scopeKey !== expectedKey) {
+      const cached = await loadCachedVectorSnapshot(expectedKey);
+      this.vectorIndex.hydrate(cached, expectedKey);
+    }
+
+    this.isSyncingVectors = true;
+    this.vectorSyncProgress = '连接向量接口…';
+    this.notify();
+
+    try {
+      const stats = await this.vectorIndex.syncMissingFromArchive({
+        archive: this.archive,
+        chat,
+        maxFloorExclusive,
+        embeddingSettings: embCfg,
+        onProgress: (done, total) => {
+          this.vectorSyncProgress = `向量化 ${done}/${total}…`;
+          this.notify();
+        },
+      });
+
+      // 若本聊天原本已 100% 缓存（或为空聊天），在手动点击测试时仍发 1 条轻量握手探针验证 Key 与模型确实可用
+      let verifiedDim = stats.dim || this.vectorIndex.dim;
+      if (stats.embedded === 0 && (forceRebuild || embeddingOverride || verifiedDim === 0)) {
+        const [probeVec] = await requestEmbeddings(['织时原楼向量连通性测试'], {
+          url: embCfg.url,
+          apiKey: embCfg.apiKey,
+          model: embCfg.model,
+          timeoutSec: embCfg.timeoutSec ?? 45,
+        });
+        verifiedDim = probeVec?.length || verifiedDim;
+        if (!this.vectorIndex.dim && verifiedDim) this.vectorIndex.dim = verifiedDim;
+      }
+
+      if (this.vectorIndex.dirty && expectedKey) {
+        await saveCachedVectorSnapshot(expectedKey, this.vectorIndex.serialize());
+        this.vectorIndex.dirty = false;
+      }
+
+      return {
+        ok: true,
+        embedded: stats.embedded,
+        totalCached: this.vectorIndex.size,
+        totalDocs: this.archive.size,
+        dim: verifiedDim,
+      };
+    } finally {
+      this.isSyncingVectors = false;
+      this.vectorSyncProgress = '';
+      this.notify();
+    }
   }
 
   async cleanAllCacheData() {
@@ -580,6 +789,12 @@ export class ChronoWeaveEngine {
       charName: ctx?.name2 || '当前角色',
       totalFloors: chat.length,
       indexedDocs: this.archive.size,
+      vectorEnabled: isEmbeddingConfigured(settings.embedding),
+      vectorDocs: this.vectorIndex.size,
+      vectorDim: this.vectorIndex.dim,
+      isSyncingVectors: this.isSyncingVectors,
+      vectorSyncProgress: this.vectorSyncProgress || '',
+      vectorError: this.vectorIndex.lastError || '',
       isConsolidating: this.isConsolidating,
       consolidationProgress: this.consolidationProgress || '',
       isProbing: this.isProbing,
@@ -618,6 +833,10 @@ export class ChronoWeaveEngine {
     if (this._idleTimer) {
       clearTimeout(this._idleTimer);
       this._idleTimer = null;
+    }
+    if (this._vectorIdleTimer) {
+      clearTimeout(this._vectorIdleTimer);
+      this._vectorIdleTimer = null;
     }
     if (this._consolidationAbort) {
       this._consolidationAbort.abort();

@@ -13,7 +13,13 @@
 import { completeSidecarPrompt, parseLooseJsonObject } from './llm.js';
 import { buildScoutUserPrompt, SCOUT_SYSTEM_PROMPT } from './prompts.js';
 import { extractCleanMessageText } from './host.js';
-import { selectSceneScopedBeliefs } from './injector.js';
+import { fuseHybridHitsRrf } from './bm25.js';
+import {
+  buildVectorCacheScopeKey,
+  isEmbeddingConfigured,
+  requestEmbeddings,
+} from './embedding.js';
+import { selectRecentResolvedThreads, selectSceneScopedBeliefs } from './injector.js';
 import { hashTextFnv1a, tokenizeText } from './tokenizer.js';
 
 export class SidecarScout {
@@ -47,6 +53,8 @@ export class SidecarScout {
       chat = [],
       userInput = '',
       archive,
+      vectorIndex = null,
+      embeddingSettings = null,
       projection,
       hotStartFloor = 0,
       primaryCharName = '',
@@ -76,8 +84,10 @@ export class SidecarScout {
     const allEpochs = Array.isArray(projection?.activeEpochs) ? projection.activeEpochs : [];
     const omittedEpochCount = epochCap > 0 && allEpochs.length > epochCap ? allEpochs.length - epochCap : 0;
 
-    // 2. 缓存门：同一聊天、同一热区边界、同一常驻章数上限、同一最新用户输入直接复用（防重生成反复扣费）
-    const cacheKey = `${scopeId}|${chat.length}|${hotStartFloor}|cap:${epochCap}|${hashTextFnv1a(userInput)}`;
+    // 2. 缓存门：同一聊天、同一热区边界、同一常驻章数上限、同一向量配置、同一最新用户输入直接复用（防重生成反复扣费）
+    const vecEnabled = Boolean(vectorIndex && isEmbeddingConfigured(embeddingSettings));
+    const vecFlag = vecEnabled ? buildVectorCacheScopeKey('v', embeddingSettings) : 'bm25';
+    const cacheKey = `${scopeId}|${chat.length}|${hotStartFloor}|cap:${epochCap}|${vecFlag}|${hashTextFnv1a(userInput)}`;
     if (this._lastCache && this._lastCache.key === cacheKey) {
       return {
         ...this._lastCache.result,
@@ -107,6 +117,18 @@ export class SidecarScout {
     const openThreadsText = projection.openThreads
       .map((t) => `- [${t.kind}] ${t.title}${t.detail ? `（${t.detail}）` : ''} (#${t.createdAt.floor})`)
       .join('\n');
+    const recentResolved = selectRecentResolvedThreads(projection.resolvedThreads, {
+      currentFloor: chat.length,
+      focusText: userInput,
+      recentSceneText: `${userInput}\n${recentHotText}`,
+    });
+    const resolvedThreadsText = recentResolved
+      .map((t) => {
+        const rf = t.resolvedAt?.floor;
+        const fTag = typeof rf === 'number' && rf >= 0 ? ` (#${rf})` : '';
+        return `- [已办结] ${t.title}${t.resolvedAt?.outcome ? `：${t.resolvedAt.outcome}` : ''}${fTag}`;
+      })
+      .join('\n');
 
     const steps = [];
     /** @type {Map<number, string>} floor -> formatted evidence block */
@@ -126,6 +148,7 @@ export class SidecarScout {
           epochCatalogText,
           activeBeliefsText,
           openThreadsText,
+          resolvedThreadsText,
           collectedEvidenceText,
           stepIndex: step,
           maxSteps: boundedSteps,
@@ -223,25 +246,75 @@ export class SidecarScout {
           continue;
         }
 
-        // 执行多组关键词 BM25 检索（need_search）
+        // 执行多组关键词 BM25 + 可选语义向量 RRF 双路混合检索（need_search）
         const queries = Array.isArray(decision.queries) && decision.queries.length > 0
           ? decision.queries.map((q) => String(q || '').trim()).filter(Boolean).slice(0, 3)
           : [userInput].filter(Boolean);
 
+        let queryVectors = null;
+        if (vecEnabled && queries.length > 0) {
+          try {
+            await vectorIndex.syncMissingFromArchive({
+              archive,
+              chat,
+              maxFloorExclusive: hotStartFloor,
+              embeddingSettings,
+              signal,
+            });
+            queryVectors = await requestEmbeddings(queries, {
+              url: embeddingSettings.url,
+              apiKey: embeddingSettings.apiKey,
+              model: embeddingSettings.model,
+              isQuery: true,
+              timeoutSec: embeddingSettings.timeoutSec ?? 45,
+              signal,
+            });
+          } catch (vecErr) {
+            console.warn('[ChronoWeave] vector search degraded to BM25:', vecErr);
+            queryVectors = null;
+          }
+        }
+
         const stepHitFloors = [];
-        for (const q of queries) {
-          const hits = archive.search(q, {
+        let usedVectorInStep = false;
+        for (let qi = 0; qi < queries.length; qi += 1) {
+          const q = queries[qi];
+          const bm25Hits = archive.search(q, {
             chat,
             maxFloorExclusive: hotStartFloor,
-            limit: 4,
+            limit: queryVectors ? 8 : 4,
             snippetChars: 320,
           });
+
+          let hits = bm25Hits.slice(0, 4);
+          if (queryVectors && queryVectors[qi]) {
+            const vecHits = vectorIndex.searchByVector(queryVectors[qi], {
+              archive,
+              chat,
+              maxFloorExclusive: hotStartFloor,
+              minSimilarity: embeddingSettings.minSimilarity ?? 0.25,
+              limit: 8,
+            });
+            if (vecHits.length > 0) usedVectorInStep = true;
+            hits = fuseHybridHitsRrf(bm25Hits, vecHits, {
+              limit: 4,
+              snippetChars: 320,
+              queryTerms: [q],
+            });
+          }
+
           for (const h of hits) {
             stepHitFloors.push(h.floor);
             if (!collectedByFloor.has(h.floor)) {
+              const modeTag =
+                h.matchSource === 'hybrid'
+                  ? `双路混合 · 语义 ${h.similarity}`
+                  : h.matchSource === 'vector'
+                    ? `向量语义 ${h.similarity}`
+                    : `匹配度 ${h.score}`;
               collectedByFloor.set(
                 h.floor,
-                `[#${h.floor} 检索命中 | ${h.speaker}${h.storyTime ? ` | ${h.storyTime}` : ''} | 匹配度 ${h.score}]\n${h.snippet}`,
+                `[#${h.floor} 检索命中 | ${h.speaker}${h.storyTime ? ` | ${h.storyTime}` : ''} | ${modeTag}]\n${h.snippet}`,
               );
             }
           }
@@ -249,6 +322,7 @@ export class SidecarScout {
         steps.push({
           step: step + 1,
           action: 'search',
+          mode: usedVectorInStep ? 'hybrid' : 'bm25',
           gap: String(decision.gap || ''),
           queries,
           hitFloors: [...new Set(stepHitFloors)],
@@ -293,26 +367,65 @@ export class SidecarScout {
         fromCache: false,
       };
     } catch (err) {
-      // 安全降级：副模型异常时退回纯本地 BM25 直检用户输入，绝不阻断主对话
-      const localHits = userInput
-        ? archive.search(userInput, { chat, maxFloorExclusive: hotStartFloor, limit: 3, snippetChars: 280 })
+      // 安全降级：副模型异常时退回本地 BM25（若开启向量则同步叠加向量语义检索），绝不阻断主对话
+      const bm25Hits = userInput
+        ? archive.search(userInput, { chat, maxFloorExclusive: hotStartFloor, limit: 6, snippetChars: 280 })
         : [];
-      const highConfidenceHits = localHits.filter((h) => h.score >= 2.2);
-      const hitFloors = highConfidenceHits.map((h) => h.floor);
+      let mergedHits = bm25Hits.filter((h) => h.score >= 2.2).slice(0, 3);
+
+      if (vecEnabled && userInput) {
+        try {
+          await vectorIndex.syncMissingFromArchive({
+            archive,
+            chat,
+            maxFloorExclusive: hotStartFloor,
+            embeddingSettings,
+            signal,
+          });
+          const [qVec] = await requestEmbeddings([userInput], {
+            url: embeddingSettings.url,
+            apiKey: embeddingSettings.apiKey,
+            model: embeddingSettings.model,
+            isQuery: true,
+            timeoutSec: embeddingSettings.timeoutSec ?? 45,
+            signal,
+          });
+          const vecHits = qVec
+            ? vectorIndex.searchByVector(qVec, {
+                archive,
+                chat,
+                maxFloorExclusive: hotStartFloor,
+                minSimilarity: embeddingSettings.minSimilarity ?? 0.25,
+                limit: 6,
+              })
+            : [];
+          if (vecHits.length > 0) {
+            mergedHits = fuseHybridHitsRrf(
+              bm25Hits.filter((h) => h.score >= 2.2),
+              vecHits,
+              { limit: 3, snippetChars: 280, queryTerms: [userInput] },
+            );
+          }
+        } catch {
+          // 保持纯本地 BM25 结果
+        }
+      }
+
+      const hitFloors = mergedHits.map((h) => h.floor);
       const recalledEpochBlock = formatRecalledNonResidentEpochs({
         allEpochs,
         omittedEpochCount,
         requestedEpochNums: matchNonResidentEpochsByTokens(allEpochs, omittedEpochCount, userInput),
         citedFloors: hitFloors,
       });
-      const floorLines = highConfidenceHits
+      const floorLines = mergedHits
         .map((h) => `[#${h.floor} ${h.speaker}${h.storyTime ? ` · ${h.storyTime}` : ''}] ${h.snippet}`)
         .join('\n');
       const fallbackBriefing = [recalledEpochBlock, floorLines].filter(Boolean).join('\n\n');
 
       return {
         triggered: Boolean(fallbackBriefing),
-        reason: `探针副模型异常（${err?.message || '未知错误'}），已自动降级为本地 BM25 检索`,
+        reason: `探针副模型异常（${err?.message || '未知错误'}），已自动降级为本地${vecEnabled ? '混合' : ' BM25 '}检索`,
         error: String(err?.message || err),
         briefing: fallbackBriefing,
         steps,

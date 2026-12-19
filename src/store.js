@@ -17,6 +17,30 @@ import { getActiveSwipeId } from './host.js';
 export const METADATA_KEY = 'chronoweave';
 export const STORE_SCHEMA_VERSION = 1;
 export const BELIEF_CATEGORIES = Object.freeze(['fact', 'item', 'location']);
+export const BELIEF_VERACITIES = Object.freeze(['fact', 'rumor', 'lie', 'dream']);
+
+/**
+ * 归一化信念真实性标签（防梦境、臆想、谎言与未证实传闻混入客观既成事实）。
+ * @param {any} rawVeracity
+ * @returns {'fact' | 'rumor' | 'lie' | 'dream'}
+ */
+export function normalizeBeliefVeracity(rawVeracity) {
+  if (typeof rawVeracity !== 'string') return 'fact';
+  const s = rawVeracity.trim().toLowerCase();
+  if (!s || s === 'fact' || s === 'true' || s === 'verified' || s === '确凿' || s === '事实') {
+    return 'fact';
+  }
+  if (s === 'rumor' || s === 'hearsay' || s === 'gossip' || s === '传闻' || s === '流言' || s === '道听途说') {
+    return 'rumor';
+  }
+  if (s === 'lie' || s === 'deception' || s === 'falsehood' || s === '谎言' || s === '伪装' || s === '误导') {
+    return 'lie';
+  }
+  if (s === 'dream' || s === 'illusion' || s === 'imagination' || s === 'hallucination' || s === '梦境' || s === '幻觉' || s === '臆想') {
+    return 'dream';
+  }
+  return 'fact';
+}
 
 /**
  * 归一化显式信念分类标签；未指定或无法识别时返回 null 以便回退至语义推断。
@@ -298,8 +322,21 @@ export function applyMemoryEvolution(state, delta, anchor = { floor: -1, swipeId
       const claim = String(item.claim || '').trim();
       if (!subject || !topic || !claim) continue;
 
-      const holder = normalizeHolder(item.holder);
+      let holder = normalizeHolder(item.holder);
       const category = normalizeBeliefCategory(item.category) || resolveBeliefCategory({ subject, topic, claim });
+      const veracity = category === 'fact' ? normalizeBeliefVeracity(item.veracity) : 'fact';
+
+      // 代码级非事实隔离硬护栏：梦境/幻觉（dream）与谎言误导（lie）绝不允许污染 objective 客观既成事实池！
+      if ((veracity === 'dream' || veracity === 'lie') && holder === 'objective' && !delta.allowOverridePinned) {
+        const isGenericSubject = /^(众人|全城|世人|江湖|朝廷|局势|流言|传闻|梦境|幻觉)$/u.test(subject);
+        if (!isGenericSubject && category === 'fact') {
+          holder = `npc:${subject}`;
+        } else if (veracity === 'dream') {
+          // 无具体角色归属的纯梦境/幻象片段直接丢弃，防止日后被当成真实历史
+          continue;
+        }
+      }
+
       const compositeKey = `${subject.toLowerCase()}\u0000${topic.toLowerCase()}\u0000${holder.toLowerCase()}`;
 
       // 定位要接替的旧信念（优先显式 supersedesId，其次同主体+同维度+同视角匹配）
@@ -333,6 +370,7 @@ export function applyMemoryEvolution(state, delta, anchor = { floor: -1, swipeId
       const newBelief = {
         id: generateId('b'),
         category,
+        veracity,
         subject,
         topic,
         claim,
@@ -480,6 +518,9 @@ export function editBeliefManually(state, beliefId, patch) {
 
   const nextCat = normalizeBeliefCategory(patch.category);
   if (nextCat) target.category = nextCat;
+  if (patch.veracity !== undefined) {
+    target.veracity = target.category === 'fact' ? normalizeBeliefVeracity(patch.veracity) : 'fact';
+  }
   if (typeof patch.subject === 'string' && patch.subject.trim()) target.subject = patch.subject.trim();
   if (typeof patch.topic === 'string' && patch.topic.trim()) target.topic = patch.topic.trim();
   if (typeof patch.claim === 'string' && patch.claim.trim()) target.claim = patch.claim.trim();
@@ -487,5 +528,17 @@ export function editBeliefManually(state, beliefId, patch) {
   if (typeof patch.pinned === 'boolean') target.pinned = patch.pinned;
   if (typeof patch.revoked === 'boolean') target.revoked = patch.revoked;
   target.updatedAt = Date.now();
+  return target;
+}
+
+/**
+ * 玩家手动将已办结的伏笔重新开启为未决状态。
+ */
+export function reopenThreadManually(state, threadId) {
+  if (!state || !Array.isArray(state.threads)) return null;
+  const target = state.threads.find((t) => t && t.id === threadId);
+  if (!target) return null;
+  target.resolvedAt = null;
+  target.revoked = false;
   return target;
 }
