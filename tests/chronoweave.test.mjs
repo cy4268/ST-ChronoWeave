@@ -2,19 +2,30 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { tokenizeText } from '../src/tokenizer.js';
-import { RawArchiveIndex } from '../src/bm25.js';
+import { fuseHybridHitsRrf, RawArchiveIndex } from '../src/bm25.js';
+import {
+  fetchEmbeddingModels,
+  formatQueryForEmbeddingModel,
+  normalizeEmbeddingBaseUrl,
+  prioritizeEmbeddingModelNames,
+  RawVectorIndex,
+  setEmbeddingOverrideForTests,
+} from '../src/embedding.js';
 import {
   applyMemoryEvolution,
   createEmptyMemoryState,
   ensureChatMemoryState,
   isCurrentLocationBelief,
+  normalizeBeliefVeracity,
   projectActiveTimeline,
+  reopenThreadManually,
   resolveBeliefCategory,
 } from '../src/store.js';
 import { computeEpochWindow, runMemoryConsolidation } from '../src/consolidator.js';
 import {
   compileEpochsPrompt,
   compileTailBriefingPrompt,
+  selectRecentResolvedThreads,
   syncArchivedFloorVisibility,
 } from '../src/injector.js';
 import {
@@ -973,4 +984,363 @@ test('章节脉络零缩略与可选常驻上限：默认超过 24 章仍保留�
   );
 
   setLlmCompletionOverride(null);
+});
+
+test('原楼语义向量 + BM25 双路 RRF 混合检索：补齐零字面重合同义词召回（含玩家原楼）、增量哈希零重复请求、切 Swipe 隔离与故障无感降级', async () => {
+  assert.equal(normalizeEmbeddingBaseUrl('https://api.siliconflow.cn/v1/embeddings'), 'https://api.siliconflow.cn/v1');
+  assert.ok(
+    formatQueryForEmbeddingModel('重病肺疾', 'Qwen/Qwen3-Embedding-8B').startsWith('Instruct: ') &&
+      formatQueryForEmbeddingModel('重病肺疾', 'Qwen/Qwen3-Embedding-8B').endsWith('\nQuery:重病肺疾'),
+    'Qwen3-Embedding 查询侧应自动包裹官方非对称 Instruct/Query 指令模板',
+  );
+  assert.equal(formatQueryForEmbeddingModel('重病肺疾', 'BAAI/bge-m3'), '重病肺疾');
+  assert.deepEqual(
+    prioritizeEmbeddingModelNames(['deepseek-ai/DeepSeek-V3', 'Qwen/Qwen3-Embedding-8B', 'BAAI/bge-m3']),
+    ['Qwen/Qwen3-Embedding-8B', 'BAAI/bge-m3'],
+  );
+
+  // 验证硅基流动 ?sub_type=embedding 模型拉取
+  const embModelRes = await fetchEmbeddingModels({
+    url: 'https://api.siliconflow.cn/v1',
+    apiKey: 'sk-mock',
+    fetchImpl: async (endpoint) => ({
+      ok: String(endpoint).includes('sub_type=embedding'),
+      status: 200,
+      async json() {
+        return {
+          data: [
+            { id: 'Qwen/Qwen3-Embedding-8B' },
+            { id: 'Qwen/Qwen3-Embedding-4B' },
+            { id: 'Qwen/Qwen3-Embedding-0.6B' },
+          ],
+        };
+      },
+    }),
+  });
+  assert.deepEqual(embModelRes.models, [
+    'Qwen/Qwen3-Embedding-0.6B',
+    'Qwen/Qwen3-Embedding-4B',
+    'Qwen/Qwen3-Embedding-8B',
+  ]);
+
+  const chat = [
+    { name: '旁白', is_user: false, is_system: false, swipe_id: 0, mes: '初春集市人声鼎沸，茶摊飘出阵阵龙井清香。' },
+    {
+      name: '沈知遥',
+      is_user: false,
+      is_system: false,
+      swipe_id: 0,
+      swipes: [
+        '寒风倒灌进破庙，她在暗夜里剧烈喘息，素白帕子上洇开一团殷红的血迹。',
+        '庙外春光明媚，她神清气爽地擦拭长剑。',
+      ],
+      mes: '寒风倒灌进破庙，她在暗夜里剧烈喘息，素白帕子上洇开一团殷红的血迹。',
+    },
+    {
+      name: '玩家',
+      is_user: true,
+      is_system: false,
+      swipe_id: 0,
+      mes: '我悄悄把半枚刻着玄武纹的青铜虎符缝进了马鞍皮垫夹层里。',
+    },
+    { name: '沈知遥', is_user: false, is_system: false, swipe_id: 0, mes: '近期热区日常对话一。' },
+    { name: '玩家', is_user: true, is_system: false, swipe_id: 0, mes: '近期热区日常对话二。' },
+  ];
+
+  const archive = new RawArchiveIndex();
+  archive.syncFromChat(chat);
+
+  // 纯 BM25 搜「她以前得过什么重病肺疾」（与 #1 楼原文「喘息 / 殷红的血迹」完全零字面重合）-> 确认纯分词返回空
+  assert.equal(archive.search('重病 肺疾', { chat, maxFloorExclusive: 3 }).length, 0);
+
+  let embedApiCalls = 0;
+  let totalEmbeddedTexts = 0;
+  setEmbeddingOverrideForTests(async (texts) => {
+    embedApiCalls += 1;
+    totalEmbeddedTexts += texts.length;
+    return texts.map((t) => {
+      // 轴 0：病症/咳血语义簇；轴 1：兵符/坐骑藏物语义簇；轴 2：普通日常闲聊簇
+      if (/(血迹|喘息|重病|肺疾|吐血)/u.test(t)) return [0.96, 0.05, 0.1];
+      if (/(虎符|马鞍|兵权信物|坐骑皮具)/u.test(t)) return [0.05, 0.95, 0.1];
+      return [0.05, 0.05, 0.98];
+    });
+  });
+
+  const embSettings = {
+    enabled: true,
+    url: 'https://api.siliconflow.cn/v1',
+    apiKey: 'sk-test',
+    model: 'Qwen/Qwen3-Embedding-8B',
+    minSimilarity: 0.5,
+  };
+
+  const vectorIndex = new RawVectorIndex();
+  const firstSync = await vectorIndex.syncMissingFromArchive({
+    archive,
+    chat,
+    maxFloorExclusive: 3,
+    embeddingSettings: embSettings,
+  });
+  assert.equal(firstSync.embedded, 3, '首次同步应把 #0..#2（含玩家原楼 #2！）共 3 楼全部向量化');
+  assert.equal(embedApiCalls, 1, '3 楼应合并为单次批量 Embedding 请求');
+
+  // 再次同步未改动聊天：必须 0 次 API 请求！
+  const secondSync = await vectorIndex.syncMissingFromArchive({
+    archive,
+    chat,
+    maxFloorExclusive: 3,
+    embeddingSettings: embSettings,
+  });
+  assert.equal(secondSync.embedded, 0);
+  assert.equal(embedApiCalls, 1, '原楼未变化时严禁重复请求 Embedding API');
+
+  // 验证 IndexedDB 快照序列化与恢复保持 Float32Array 精度
+  const snap = vectorIndex.serialize();
+  const restoredVecIndex = new RawVectorIndex();
+  assert.equal(restoredVecIndex.hydrate(snap), true);
+  assert.equal(restoredVecIndex.size, 3);
+
+  // 验证玩家原楼（#2 楼「青铜虎符缝进马鞍」）也能通过纯意象词「坐骑皮具里的兵权信物」被混合检索精准捞出！
+  const scout = new SidecarScout();
+  const projection = projectActiveTimeline(createEmptyMemoryState(), chat);
+  let scoutStep = 0;
+  setLlmCompletionOverride(async ({ userPrompt }) => {
+    scoutStep += 1;
+    if (scoutStep === 1) {
+      return JSON.stringify({
+        status: 'need_search',
+        gap: '需查明早期重病迹象与坐骑藏匿信物',
+        queries: ['重病 肺疾', '坐骑皮具里的兵权信物'],
+        readFloors: [],
+        recallEpochs: [],
+        briefing: '',
+      });
+    }
+    assert.ok(userPrompt.includes('#1 检索命中') && userPrompt.includes('殷红的血迹'), '第 2 步探针应收到向量召回的 #1 楼咳血原文');
+    assert.ok(userPrompt.includes('#2 检索命中') && userPrompt.includes('青铜虎符'), '第 2 步探针应收到向量召回的 #2 楼玩家原话');
+    return JSON.stringify({
+      status: 'ready',
+      gap: '已由语义向量补齐重病与虎符原楼证据',
+      queries: [],
+      readFloors: [],
+      recallEpochs: [],
+      briefing: '- 沈知遥曾在破庙寒夜剧烈喘息咳血 [#1]；玩家曾将玄武纹青铜虎符缝入马鞍皮垫夹层 [#2]。',
+    });
+  });
+
+  const probeRes = await scout.probe({
+    scopeId: 'hybrid-vec-test',
+    chat,
+    userInput: '她以前得过什么重病？另外我藏在坐骑皮具里的兵权信物还在吗？',
+    archive,
+    vectorIndex: restoredVecIndex,
+    embeddingSettings: embSettings,
+    projection,
+    hotStartFloor: 3,
+    maxSteps: 2,
+  });
+
+  assert.equal(probeRes.triggered, true);
+  assert.equal(probeRes.steps[0].mode, 'hybrid', '探针轨迹应标记本步使用了双路混合检索');
+  assert.deepEqual(probeRes.citedFloors, [1, 2]);
+  assert.equal(embedApiCalls, 2, '本轮 2 条检索词也应合并为 1 次批量 Embedding 请求');
+
+  // 验证切换 #1 楼 Swipe 分支后，旧 Swipe 0 的咳血向量自动隔离不串线
+  chat[1].swipe_id = 1;
+  chat[1].mes = chat[1].swipes[1];
+  archive.syncFromChat(chat);
+  await restoredVecIndex.syncMissingFromArchive({
+    archive,
+    chat,
+    maxFloorExclusive: 3,
+    embeddingSettings: embSettings,
+  });
+  const illQueryVec = new Float32Array([0.96, 0.05, 0.1]);
+  const afterSwipeHits = restoredVecIndex.searchByVector(illQueryVec, {
+    archive,
+    chat,
+    maxFloorExclusive: 3,
+    minSimilarity: 0.5,
+  });
+  assert.equal(afterSwipeHits.length, 0, '切到健康分支 Swipe #1 后，Swipe #0 的咳血向量绝不能串线召回');
+
+  // 验证向量 API 突发故障时自动无感降级回本地 BM25，绝不炸主对话
+  setEmbeddingOverrideForTests(async () => {
+    throw new Error('向量 API 错误 (HTTP 429)：Rate limit exceeded');
+  });
+  scout.clearCache();
+  scoutStep = 0;
+  setLlmCompletionOverride(async () => {
+    scoutStep += 1;
+    if (scoutStep === 1) {
+      return JSON.stringify({
+        status: 'need_search',
+        gap: '查虎符位置',
+        queries: ['青铜虎符 马鞍'],
+        readFloors: [],
+        recallEpochs: [],
+        briefing: '',
+      });
+    }
+    return JSON.stringify({
+      status: 'ready',
+      gap: '已查明',
+      queries: [],
+      readFloors: [],
+      recallEpochs: [],
+      briefing: '- 青铜虎符缝在马鞍夹层 [#2]。',
+    });
+  });
+
+  const degradedRes = await scout.probe({
+    scopeId: 'hybrid-degrade-test',
+    chat,
+    userInput: '虎符在哪？',
+    archive,
+    vectorIndex: restoredVecIndex,
+    embeddingSettings: embSettings,
+    projection,
+    hotStartFloor: 3,
+    maxSteps: 2,
+  });
+  assert.equal(degradedRes.triggered, true);
+  assert.equal(degradedRes.steps[0].mode, 'bm25', '向量接口报错时应自动无缝退回本地 BM25 命中 #2 楼');
+  assert.deepEqual(degradedRes.citedFloors, [2]);
+
+  // 验证双路共中时 RRF 分数高于单路命中
+  const rrfRanked = fuseHybridHitsRrf(
+    [{ floor: 10, swipeId: 0, speaker: '甲', score: 4.5, snippet: '双路同时命中' }, { floor: 11, swipeId: 0, speaker: '乙', score: 5.1, snippet: '仅分词命中' }],
+    [{ floor: 10, swipeId: 0, similarity: 0.72, doc: { speaker: '甲', rawText: '双路同时命中' } }],
+    { limit: 5 },
+  );
+  assert.equal(rrfRanked[0].floor, 10, '双路同时命中的 #10 楼应通过 RRF 融合排在榜首');
+  assert.equal(rrfRanked[0].matchSource, 'hybrid');
+
+  setEmbeddingOverrideForTests(null);
+  setLlmCompletionOverride(null);
+  assert.ok(totalEmbeddedTexts > 0);
+});
+
+test('近期已办结事项反向防重提与梦境/谎言/传闻代码级防伪隔离护栏', () => {
+  assert.equal(normalizeBeliefVeracity('噩梦'), 'fact');
+  assert.equal(normalizeBeliefVeracity('梦境'), 'dream');
+  assert.equal(normalizeBeliefVeracity('流言'), 'rumor');
+  assert.equal(normalizeBeliefVeracity('谎言'), 'lie');
+
+  const chat = Array.from({ length: 300 }, (_, i) => ({
+    name: i % 2 === 0 ? '墨恒' : '沈知遥',
+    is_user: i % 2 === 0,
+    is_system: false,
+    swipe_id: 0,
+    mes: `第 ${i} 楼日常推进对白`,
+  }));
+  const state = createEmptyMemoryState();
+
+  // 1. 第 #10 楼立下两桩长线约定，同时副模型误把「角色噩梦」「谎言误导」「无主幻象」标成了 objective 客观事实
+  applyMemoryEvolution(
+    state,
+    {
+      beliefs: [
+        {
+          subject: '沈知遥',
+          topic: '漕运案父亲下落',
+          claim: '梦见父亲在寒江孤舟上向自己挥手告别',
+          veracity: 'dream',
+          holder: 'objective', // 故意错标为客观事实，验证代码级护栏自动纠偏为 npc:沈知遥
+        },
+        {
+          subject: '沈知遥',
+          topic: '对粮行孙掌柜立场认知',
+          claim: '被孙掌柜伪造的救命马车说辞蒙蔽，以为他是忠厚恩人',
+          veracity: 'lie',
+          holder: 'objective', // 故意错标为客观事实，验证代码级护栏自动纠偏为 npc:沈知遥
+        },
+        {
+          subject: '梦境',
+          topic: '过场幻象',
+          claim: '天降赤雪的无主梦境残片',
+          veracity: 'dream',
+          holder: 'objective', // 无主梦境应被直接拦截丢弃
+        },
+        {
+          subject: '盐引旧账册',
+          topic: '坊间风声',
+          claim: '茶寮传闻旧账房曾现身扬州古运河画舫',
+          veracity: 'rumor',
+          holder: 'objective',
+        },
+      ],
+      newThreads: [
+        { kind: 'promise', title: '永昌当铺赎回银怀表', detail: '月底前赎回母亲遗物' },
+        { kind: 'promise', title: '二十四桥归还白玉海棠簪', detail: '北上扬州时交还表姐苏映雪' },
+      ],
+    },
+    { floor: 10, swipeId: 0, storyTime: '九月初二' },
+    chat,
+  );
+
+  let proj = projectActiveTimeline(state, chat);
+  assert.ok(!proj.activeBeliefs.some((b) => b.subject === '梦境'), '无主纯梦境片段必须被硬护栏拦截丢弃');
+  const dreamCard = proj.activeBeliefs.find((b) => b.veracity === 'dream');
+  const lieCard = proj.activeBeliefs.find((b) => b.veracity === 'lie');
+  assert.equal(dreamCard.holder, 'npc:沈知遥', '误标为客观的角色梦境必须被自动隔离进该角色私有视角');
+  assert.equal(lieCard.holder, 'npc:沈知遥', '误标为客观的角色受骗认知必须被自动隔离进该角色私有视角');
+
+  // 2. 第 #30 楼办结「赎回银怀表」（距 #300 楼已过去 270 楼 > 120 楼窗口）；第 #270 楼办结「归还白玉海棠簪」（距 #300 楼仅 30 楼 <= 120 楼窗口）
+  const watchThread = proj.openThreads.find((t) => t.title.includes('银怀表'));
+  const hairpinThread = proj.openThreads.find((t) => t.title.includes('白玉海棠簪'));
+
+  applyMemoryEvolution(
+    state,
+    { resolveThreads: [{ id: watchThread.id, outcome: '已由墨恒凑银从东市永昌当铺赎回' }] },
+    { floor: 30, swipeId: 0 },
+    chat,
+  );
+  applyMemoryEvolution(
+    state,
+    { resolveThreads: [{ id: hairpinThread.id, outcome: '已于瘦西湖二十四桥吹台亲手交还苏映雪' }] },
+    { floor: 270, swipeId: 0 },
+    chat,
+  );
+
+  proj = projectActiveTimeline(state, chat);
+  assert.equal(proj.openThreads.length, 0);
+  assert.equal(proj.resolvedThreads.length, 2);
+
+  // 普通日常轮次（未提银怀表）：近 120 楼内刚办结的海棠簪自动注入防重提，270 楼前早办完的银怀表自动休眠省 Token
+  const routinePrompt = compileTailBriefingPrompt({
+    projection: proj,
+    chat,
+    primaryCharName: '沈知遥',
+  });
+  assert.ok(routinePrompt.includes('■ 近期已了结事项（均已履行或作废，切勿再作为未完成待办重提或催促）：'));
+  assert.ok(routinePrompt.includes('二十四桥归还白玉海棠簪 —— 已于瘦西湖二十四桥吹台亲手交还苏映雪 [#270]'));
+  assert.ok(!routinePrompt.includes('永昌当铺赎回银怀表'), '超过 120 楼且当前未提及的古早已办结事项应自动休眠不占空间');
+  assert.ok(routinePrompt.includes('【梦境/幻觉余波（非现实发生）】沈知遥'));
+  assert.ok(routinePrompt.includes('【受谎言误导认知】沈知遥'));
+  assert.ok(routinePrompt.includes('【传闻未证实】盐引旧账册'));
+
+  // 第 #300 楼玩家突然提起「永昌当铺那块银怀表」：休眠的古早已办结项立即被词元唤醒注入防重提！
+  chat.push({ name: '墨恒', is_user: true, is_system: false, swipe_id: 0, mes: '路过东市永昌当铺，想起当初赎银怀表那天的事。' });
+  const awakenedPrompt = compileTailBriefingPrompt({
+    projection: proj,
+    chat,
+    primaryCharName: '沈知遥',
+  });
+  assert.ok(
+    awakenedPrompt.includes('永昌当铺赎回银怀表 —— 已由墨恒凑银从东市永昌当铺赎回 [#30]'),
+    '当对话重新提及古早约定关键词时，休眠的已办结事项应被立即唤醒防重提',
+  );
+
+  // 删楼回退到 #250 楼（#270 归还海棠簪尚未发生）：海棠簪自动退回未决 openThreads！
+  const projAt250 = projectActiveTimeline(state, chat.slice(0, 251));
+  assert.equal(projAt250.openThreads.length, 1);
+  assert.ok(projAt250.openThreads[0].title.includes('白玉海棠簪'));
+  assert.equal(projAt250.resolvedThreads.length, 1);
+
+  // 玩家手动点击「重新开启为未决」：可一键把已办结事项恢复到 openThreads
+  reopenThreadManually(state, hairpinThread.id);
+  const reopenedProj = projectActiveTimeline(state, chat);
+  assert.ok(reopenedProj.openThreads.some((t) => t.id === hairpinThread.id));
+  assert.equal(selectRecentResolvedThreads(reopenedProj.resolvedThreads, { currentFloor: 50 }).length, 1);
 });
